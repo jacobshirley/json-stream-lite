@@ -491,8 +491,18 @@ export class YamlScalar extends YamlEntity<string | number | boolean | null> {
         const bytes: number[] = []
 
         while (this.buffer.peek() !== B.doubleQuote) {
+            if (this.buffer.peek() === null) {
+                throw new YamlStreamLiteError(
+                    'Unterminated double-quoted scalar',
+                )
+            }
             const byte = this.buffer.next()
             if (byte === B.backslash) {
+                if (this.buffer.peek() === null) {
+                    throw new YamlStreamLiteError(
+                        'Unterminated double-quoted scalar',
+                    )
+                }
                 const esc = this.buffer.next()
                 switch (esc) {
                     case B.doubleQuote:
@@ -604,6 +614,11 @@ export class YamlScalar extends YamlEntity<string | number | boolean | null> {
 
         while (true) {
             const byte = this.buffer.peek()
+            if (byte === null) {
+                throw new YamlStreamLiteError(
+                    'Unterminated single-quoted scalar',
+                )
+            }
             if (byte === B.singleQuote) {
                 this.buffer.next()
                 // '' is an escaped single quote

@@ -54,6 +54,10 @@ export class ByteBuffer {
     protected buffer: number[] = []
     /** Optional async iterable input source */
     protected asyncIterable?: ByteStream
+    /** Cached sync iterator */
+    private syncIterator?: Iterator<StreamInput>
+    /** Cached async iterator */
+    private asyncIterator?: AsyncIterator<StreamInput>
 
     /**
      * Creates a new ByteBuffer instance.
@@ -80,11 +84,15 @@ export class ByteBuffer {
             return false
         }
 
-        const iterator = this.asyncIterable[Symbol.iterator]()
+        // Reuse one iterator: re-iterable inputs (arrays, objects with a
+        // [Symbol.iterator] method) would otherwise restart on every read.
+        if (!this.syncIterator) {
+            this.syncIterator = this.asyncIterable[Symbol.iterator]()
+        }
 
         let processed = false
         while (this.length < this.maxBufferSize || !processed) {
-            const next = iterator.next()
+            const next = this.syncIterator.next()
             processed = true
 
             if (next.done) {
@@ -113,12 +121,15 @@ export class ByteBuffer {
         ) {
             return
         }
-        const iterator = this.asyncIterable[Symbol.asyncIterator]()
+
+        if (!this.asyncIterator) {
+            this.asyncIterator = this.asyncIterable[Symbol.asyncIterator]()
+        }
 
         let processed = false
         while (this.length < this.maxBufferSize || !processed) {
             processed = true
-            const next = await iterator.next()
+            const next = await this.asyncIterator.next()
 
             if (next.done) {
                 this.eof = true
@@ -231,7 +242,9 @@ export class ByteBuffer {
      */
     next(): number {
         if (this.bufferIndex >= this.buffer.length) {
-            if (this.readStream()) {
+            // Once EOF is signaled readStream() keeps returning true for a
+            // finished sync source, which would recurse until the stack overflows.
+            if (!this.eof && this.readStream()) {
                 return this.next()
             }
 
