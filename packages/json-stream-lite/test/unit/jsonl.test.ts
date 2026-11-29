@@ -111,14 +111,12 @@ describe('JsonLines', () => {
                 .join(''),
         )
 
-        const noJsonc = JsonLines.stringify([{ a: [1] }], null, { jsonc: true })
-        expect([...noJsonc].join('')).toBe('{"a":[1]}\n')
-
-        // Base-class signature: indent is ignored, options still apply
-        const indented = JsonLines.stringify([{ a: [1] }], null, 2, {
+        // Same parameters as JsonEntity.stringify; indent and jsonc are
+        // ignored so every line stays compact, plain JSON
+        const plain = JsonLines.stringify([{ a: [1] }], null, 2, {
             jsonc: true,
         })
-        expect([...indented].join('')).toBe('{"a":[1]}\n')
+        expect([...plain].join('')).toBe('{"a":[1]}\n')
 
         const decoder = new TextDecoder()
         const bytes = [...JsonLines.stringifyBytes(expected)]

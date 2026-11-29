@@ -1219,18 +1219,6 @@ export class JsonArray<T = any> extends JsonEntity<T[]> {
 }
 
 /**
- * Resolves the options argument of the `JsonLines.stringify*` helpers, which
- * also accept the base class's `(value, replacer, indent, options)` signature.
- * JSON Lines output is never indented, so a numeric `indent` is ignored.
- */
-function jsonLinesOptions(
-    indentOrOptions: number | JsonStreamStringifyOptions | undefined,
-    options: JsonStreamStringifyOptions | undefined,
-): JsonStreamStringifyOptions | undefined {
-    return typeof indentOrOptions === 'object' ? indentOrOptions : options
-}
-
-/**
  * Represents a JSON Lines (JSONL / NDJSON) document: a sequence of JSON values
  * separated by newlines. Provides streaming access to each line's value.
  *
@@ -1348,138 +1336,63 @@ export class JsonLines<T = any> extends JsonEntity<T[]> {
     }
 
     /**
-     * Serializes values as JSON Lines (JSONL / NDJSON): one compact JSON value
-     * per line, each terminated by a newline. Overrides the inherited
-     * {@link JsonEntity.stringify}, which would produce a JSON array.
+     * Serializes values as JSON Lines (JSONL / NDJSON) using json-stream-lite.
      * See `jsonLinesStringify` for more details.
-     *
-     * @param values - The values to serialize, one per line
-     * @param replacer - Optional replacer function or array
-     * @param options - Additional stringification options (`jsonc` is ignored)
+     * @param indent - Ignored: JSON Lines output is never indented
      * @returns A generator yielding JSON Lines string chunks
-     *
-     * @example
-     * ```typescript
-     * const text = [...JsonLines.stringify([{ a: 1 }, { a: 2 }])].join('')
-     * // '{"a":1}\n{"a":2}\n'
-     * ```
      */
     static stringify(
         values: Iterable<unknown>,
         replacer?: any,
-        options?: JsonStreamStringifyOptions,
-    ): Generator<string>
-    /** @deprecated JSON Lines output is never indented; `indent` is ignored. */
-    static stringify(
-        values: Iterable<unknown>,
-        replacer?: any,
-        indent?: number,
-        options?: JsonStreamStringifyOptions,
-    ): Generator<string>
-    static stringify(
-        values: Iterable<unknown>,
-        replacer?: any,
-        indentOrOptions?: number | JsonStreamStringifyOptions,
+        indent: number = 0,
         options?: JsonStreamStringifyOptions,
     ): Generator<string> {
-        return jsonLinesStringify(
-            values,
-            replacer,
-            jsonLinesOptions(indentOrOptions, options),
-        )
+        return jsonLinesStringify(values, replacer, options)
     }
 
     /**
-     * Serializes values as JSON Lines, yielding Uint8Array byte chunks.
+     * Serializes values as JSON Lines as Uint8Array byte chunks using json-stream-lite.
      * See `jsonLinesStringifyBytes` for more details.
-     *
+     * @param indent - Ignored: JSON Lines output is never indented
      * @returns A generator yielding JSON Lines byte chunks
      */
     static stringifyBytes(
         values: Iterable<unknown>,
         replacer?: any,
-        options?: JsonStreamStringifyOptions,
-    ): Generator<Uint8Array>
-    /** @deprecated JSON Lines output is never indented; `indent` is ignored. */
-    static stringifyBytes(
-        values: Iterable<unknown>,
-        replacer?: any,
-        indent?: number,
-        options?: JsonStreamStringifyOptions,
-    ): Generator<Uint8Array>
-    static stringifyBytes(
-        values: Iterable<unknown>,
-        replacer?: any,
-        indentOrOptions?: number | JsonStreamStringifyOptions,
+        indent: number = 0,
         options?: JsonStreamStringifyOptions,
     ): Generator<Uint8Array> {
-        return jsonLinesStringifyBytes(
-            values,
-            replacer,
-            jsonLinesOptions(indentOrOptions, options),
-        )
+        return jsonLinesStringifyBytes(values, replacer, options)
     }
 
     /**
-     * Asynchronously serializes values (sync or async iterable) as JSON Lines.
+     * Asynchronously serializes values as JSON Lines using json-stream-lite.
      * See `jsonLinesStringifyAsync` for more details.
-     *
+     * @param indent - Ignored: JSON Lines output is never indented
      * @returns An async generator yielding JSON Lines string chunks
-     */
+     * */
     static stringifyAsync(
         values: AsyncIterable<unknown> | Iterable<unknown>,
         replacer?: any,
-        options?: JsonStreamStringifyOptions,
-    ): AsyncGenerator<string>
-    /** @deprecated JSON Lines output is never indented; `indent` is ignored. */
-    static stringifyAsync(
-        values: AsyncIterable<unknown> | Iterable<unknown>,
-        replacer?: any,
-        indent?: number,
-        options?: JsonStreamStringifyOptions,
-    ): AsyncGenerator<string>
-    static stringifyAsync(
-        values: AsyncIterable<unknown> | Iterable<unknown>,
-        replacer?: any,
-        indentOrOptions?: number | JsonStreamStringifyOptions,
+        indent: number = 0,
         options?: JsonStreamStringifyOptions,
     ): AsyncGenerator<string> {
-        return jsonLinesStringifyAsync(
-            values,
-            replacer,
-            jsonLinesOptions(indentOrOptions, options),
-        )
+        return jsonLinesStringifyAsync(values, replacer, options)
     }
 
     /**
-     * Asynchronously serializes values as JSON Lines, yielding Uint8Array
-     * byte chunks. See `jsonLinesStringifyBytesAsync` for more details.
-     *
+     * Asynchronously serializes values as JSON Lines as Uint8Array byte chunks using json-stream-lite.
+     * See `jsonLinesStringifyBytesAsync` for more details.
+     * @param indent - Ignored: JSON Lines output is never indented
      * @returns An async generator yielding JSON Lines byte chunks
-     */
+     * */
     static stringifyBytesAsync(
         values: AsyncIterable<unknown> | Iterable<unknown>,
         replacer?: any,
-        options?: JsonStreamStringifyOptions,
-    ): AsyncGenerator<Uint8Array>
-    /** @deprecated JSON Lines output is never indented; `indent` is ignored. */
-    static stringifyBytesAsync(
-        values: AsyncIterable<unknown> | Iterable<unknown>,
-        replacer?: any,
-        indent?: number,
-        options?: JsonStreamStringifyOptions,
-    ): AsyncGenerator<Uint8Array>
-    static stringifyBytesAsync(
-        values: AsyncIterable<unknown> | Iterable<unknown>,
-        replacer?: any,
-        indentOrOptions?: number | JsonStreamStringifyOptions,
+        indent: number = 0,
         options?: JsonStreamStringifyOptions,
     ): AsyncGenerator<Uint8Array> {
-        return jsonLinesStringifyBytesAsync(
-            values,
-            replacer,
-            jsonLinesOptions(indentOrOptions, options),
-        )
+        return jsonLinesStringifyBytesAsync(values, replacer, options)
     }
 
     /**
