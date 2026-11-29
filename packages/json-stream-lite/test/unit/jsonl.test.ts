@@ -99,6 +99,47 @@ describe('JsonLines', () => {
         expect(out.join('')).toBe('{"a":[1]}\n')
     })
 
+    it('has static stringify helpers that write JSONL, not a JSON array', async () => {
+        expect([...JsonLines.stringify(expected)].join('')).toBe(text)
+
+        const times10 = (_key: string, v: unknown) =>
+            typeof v === 'number' ? v * 10 : v
+        const replaced = [...JsonLines.stringify([{ a: 1 }, 2], times10)]
+        expect(replaced.join('')).toBe(
+            [{ a: 1 }, 2]
+                .map((v) => JSON.stringify(v, times10) + '\n')
+                .join(''),
+        )
+
+        const noJsonc = JsonLines.stringify([{ a: [1] }], null, { jsonc: true })
+        expect([...noJsonc].join('')).toBe('{"a":[1]}\n')
+
+        // Base-class signature: indent is ignored, options still apply
+        const indented = JsonLines.stringify([{ a: [1] }], null, 2, {
+            jsonc: true,
+        })
+        expect([...indented].join('')).toBe('{"a":[1]}\n')
+
+        const decoder = new TextDecoder()
+        const bytes = [...JsonLines.stringifyBytes(expected)]
+        expect(bytes[0]).toBeInstanceOf(Uint8Array)
+        expect(bytes.map((b) => decoder.decode(b)).join('')).toBe(text)
+
+        async function* values() {
+            yield* expected
+        }
+        let s = ''
+        for await (const c of JsonLines.stringifyAsync(values())) s += c
+        expect(s).toBe(text)
+
+        let b = ''
+        for await (const c of JsonLines.stringifyBytesAsync(expected)) {
+            expect(c).toBeInstanceOf(Uint8Array)
+            b += decoder.decode(c)
+        }
+        expect(b).toBe(text)
+    })
+
     it('round-trips', () => {
         expect(new JsonLines(text).read()).toEqual(expected)
     })

@@ -216,7 +216,7 @@ See [docs](https://jacobshirley.github.io/json-stream-lite/v1).
 ### JSON Lines (JSONL / NDJSON)
 
 ```typescript
-import { JsonLines, jsonLinesStringify } from 'json-stream-lite'
+import { JsonLines } from 'json-stream-lite'
 
 // Parse lazily, one value per line (blank lines are skipped)
 for (const line of new JsonLines('{"a":1}\n{"a":2}\n')) {
@@ -231,14 +231,14 @@ for await (const line of new JsonLines(response.body!)) {
 
 // Stringify: one compact value per line, newline-terminated
 // (values with no JSON representation, e.g. undefined, are written as null)
-for (const chunk of jsonLinesStringify([{ a: 1 }, { a: 2 }])) {
+for (const chunk of JsonLines.stringify([{ a: 1 }, { a: 2 }])) {
     process.stdout.write(chunk)
 }
 ```
 
 By default the parser is lenient: blank lines are ignored and several values may share a line. Set `lines.strict = true` on a `JsonLines` instance to reject both, as the [JSON Lines](https://jsonlines.org/) format requires.
 
-Also available: `jsonLinesStringifyBytes`, `jsonLinesStringifyAsync`, `jsonLinesStringifyBytesAsync`.
+Also available: `JsonLines.stringifyBytes`, `JsonLines.stringifyAsync` (accepts sync or async iterables) and `JsonLines.stringifyBytesAsync`, plus the equivalent standalone functions `jsonLinesStringify`, `jsonLinesStringifyBytes`, `jsonLinesStringifyAsync` and `jsonLinesStringifyBytesAsync`.
 
 ## Advanced Usage
 
