@@ -10,10 +10,6 @@ import { ByteStream, JsonKeyValuePair, StreamInput } from './types.js'
 import { bytesToNumber, bytesToString } from './utils.js'
 
 /**
- * Map of character names to their byte values for JSON parsing.
- * Contains commonly used characters in JSON syntax.
- */
-/**
  * Sets an own, enumerable property. Plain assignment would treat a member
  * named `__proto__` as the prototype setter instead of creating a property.
  */
@@ -30,6 +26,19 @@ function setOwnProperty(obj: object, key: string, value: unknown): void {
     }
 }
 
+/**
+ * Chunk size used when JsonString.readAsync() streams a string. When more
+ * input is needed, at most this much of the string is parsed again.
+ */
+const ASYNC_READ_CHUNK_SIZE = 16 * 1024
+
+/** Marks the end of a container's items in the async read loops below. */
+const END = Symbol('end')
+
+/**
+ * Map of character names to their byte values for JSON parsing.
+ * Contains commonly used characters in JSON syntax.
+ */
 const BYTE_MAP = {
     quotes: 34,
     a: 97,
@@ -454,6 +463,33 @@ export abstract class JsonEntity<T> {
     }
 
     /**
+     * Advances a restartable item generator (such as `items()` or
+     * `members()`), reading more input until the next item has started.
+     *
+     * @param generator - The generator to advance
+     * @param restart - Creates a fresh generator after a failed attempt; the
+     * buffer has been rewound to the same item boundary
+     * @returns The generator's next result
+     */
+    protected async nextAsync<I>(
+        generator: Generator<I>,
+        restart: () => Generator<I>,
+    ): Promise<IteratorResult<I>> {
+        while (true) {
+            const next = this.tryParse(() => generator.next())
+            if (next !== undefined) {
+                return next
+            }
+            if (this.buffer.atEof()) {
+                // Let the synchronous parser raise the usual error
+                return restart().next()
+            }
+            await this.buffer.readStreamAsync()
+            generator = restart()
+        }
+    }
+
+    /**
      * Attempts to parse by executing a callback, reverting buffer state on failure.
      *
      * @typeParam T - The return type of the callback
@@ -815,6 +851,53 @@ export class JsonString<T extends string = string> extends JsonEntity<T> {
                 yield next.value
             }
         }
+    }
+
+    /**
+     * Asynchronously reads the string from a stream.
+     *
+     * Reads through {@link streamBytesAsync}, which resumes mid-string when
+     * more input is needed, so a long string split across many chunks is
+     * not re-parsed from its opening quote on every refill.
+     *
+     * @returns A promise that resolves to the parsed string value
+     */
+    async readAsync(): Promise<T> {
+        if (this.consumed) {
+            throw new Error('JSON entity has already been consumed.')
+        }
+
+        // Fast path: the whole string is already buffered
+        const whole = this.tryParse(() => this.read())
+        if (whole !== undefined) {
+            return whole
+        }
+
+        for await (const _ of this.preCommentsAsync) {
+        }
+
+        const chunks: Uint8Array[] = []
+        let length = 0
+        for await (const chunk of this.streamBytesAsync(
+            ASYNC_READ_CHUNK_SIZE,
+        )) {
+            chunks.push(chunk)
+            length += chunk.length
+        }
+
+        if (!this.consumed) {
+            // The input ended before the string started: let the synchronous
+            // parser raise the usual error.
+            return this.read()
+        }
+
+        const bytes = new Uint8Array(length)
+        let offset = 0
+        for (const chunk of chunks) {
+            bytes.set(chunk, offset)
+            offset += chunk.length
+        }
+        return bytesToString(bytes) as T
     }
 
     /**
@@ -1225,6 +1308,64 @@ export class JsonObject<T extends object = any> extends JsonEntity<T> {
     }
 
     /**
+     * Asynchronously reads the whole object from a stream.
+     *
+     * Reads member by member through {@link membersAsync}, so when more
+     * input is needed only the current member is parsed again, not the
+     * whole object.
+     *
+     * @returns A promise that resolves to the parsed object
+     */
+    async readAsync(): Promise<T> {
+        if (this.consumed) {
+            throw new Error('JSON entity has already been consumed.')
+        }
+
+        for await (const _ of this.preCommentsAsync) {
+        }
+
+        const obj: any = {}
+        let members = this.members()
+
+        while (true) {
+            // Fast path: read a whole member synchronously if it is buffered
+            const member = this.tryParse(() => {
+                const next = members.next()
+                if (next.done) return END
+                return {
+                    key: next.value.key.read(),
+                    value: next.value.value.readValue(),
+                }
+            })
+
+            if (member === END) break
+            if (member !== undefined) {
+                setOwnProperty(obj, member.key, member.value)
+                continue
+            }
+
+            // Not buffered yet: restart at this member and read it
+            // incrementally, so only the unfinished part waits for input.
+            members = this.members()
+            const next = await this.nextAsync(members, () => {
+                members = this.members()
+                return members
+            })
+            if (next.done) break
+
+            const keyString = await next.value.key.readAsync()
+            setOwnProperty(
+                obj,
+                keyString,
+                await next.value.value.readValueAsync(),
+            )
+        }
+
+        this.consumed = true
+        return obj
+    }
+
+    /**
      * Returns an iterator for object members.
      * Enables use of for...of loops on JsonObject.
      */
@@ -1334,6 +1475,54 @@ export class JsonArray<T = any> extends JsonEntity<T[]> {
 
             await this.buffer.readStreamAsync()
         }
+    }
+
+    /**
+     * Asynchronously reads the whole array from a stream.
+     *
+     * Reads item by item through {@link itemsAsync}, so when more input is
+     * needed only the current item is parsed again, not the whole array.
+     *
+     * @returns A promise that resolves to the parsed array
+     */
+    async readAsync(): Promise<T[]> {
+        if (this.consumed) {
+            throw new Error('JSON entity has already been consumed.')
+        }
+
+        for await (const _ of this.preCommentsAsync) {
+        }
+
+        const values: T[] = []
+        let items = this.items()
+
+        while (true) {
+            // Fast path: read a whole item synchronously if it is buffered
+            const item = this.tryParse(() => {
+                const next = items.next()
+                return next.done ? END : { value: next.value.readValue() }
+            })
+
+            if (item === END) break
+            if (item !== undefined) {
+                values.push(item.value as T)
+                continue
+            }
+
+            // Not buffered yet: restart at this item and read it
+            // incrementally, so only the unfinished part waits for input.
+            items = this.items()
+            const next = await this.nextAsync(items, () => {
+                items = this.items()
+                return items
+            })
+            if (next.done) break
+
+            values.push((await next.value.readValueAsync()) as T)
+        }
+
+        this.consumed = true
+        return values
     }
 
     /**
