@@ -126,8 +126,17 @@ export class ByteBuffer {
             this.asyncIterator = this.asyncIterable[Symbol.asyncIterator]()
         }
 
+        // Everything from bufferIndex on is parsed again after this read.
+        // Reading at least that many new bytes grows the buffer
+        // geometrically, so an entity that is retried whole (such as a large
+        // scalar) is re-parsed O(log n) times instead of once per chunk.
+        const pending = this.length - this.bufferIndex
+        const target = this.allowBufferToBeExceeded
+            ? Math.max(this.maxBufferSize, this.length + pending)
+            : this.maxBufferSize
+
         let processed = false
-        while (this.length < this.maxBufferSize || !processed) {
+        while (this.length < target || !processed) {
             processed = true
             const next = await this.asyncIterator.next()
 
@@ -291,7 +300,13 @@ export class ByteBuffer {
      * @returns boolean indicating whether to compact the buffer
      */
     canCompact(): boolean {
-        return this.bufferIndex > this.maxBufferSize
+        // Compacting copies everything not yet consumed, so only do it once
+        // the consumed part is at least as large: otherwise a large buffered
+        // input is copied again every maxBufferSize bytes (quadratic).
+        return (
+            this.bufferIndex > this.maxBufferSize &&
+            this.bufferIndex * 2 >= this.buffer.length
+        )
     }
 
     /**
