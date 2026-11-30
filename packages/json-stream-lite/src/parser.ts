@@ -13,6 +13,23 @@ import { bytesToNumber, bytesToString } from './utils.js'
  * Map of character names to their byte values for JSON parsing.
  * Contains commonly used characters in JSON syntax.
  */
+/**
+ * Sets an own, enumerable property. Plain assignment would treat a member
+ * named `__proto__` as the prototype setter instead of creating a property.
+ */
+function setOwnProperty(obj: object, key: string, value: unknown): void {
+    if (key === '__proto__') {
+        Object.defineProperty(obj, key, {
+            value,
+            writable: true,
+            enumerable: true,
+            configurable: true,
+        })
+    } else {
+        ;(obj as Record<string, unknown>)[key] = value
+    }
+}
+
 const BYTE_MAP = {
     quotes: 34,
     a: 97,
@@ -1167,7 +1184,7 @@ export class JsonObject<T extends object = any> extends JsonEntity<T> {
 
         for (const { key, value } of this.members()) {
             const keyString = key.read()
-            obj[keyString] = value.readValue()
+            setOwnProperty(obj, keyString, value.readValue())
         }
 
         return obj
