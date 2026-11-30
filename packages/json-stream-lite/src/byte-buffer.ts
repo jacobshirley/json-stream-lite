@@ -327,11 +327,18 @@ export class ByteBuffer {
     /**
      * Override to customize when to compact the buffer
      * By default, compacts when more than maxBufferSize bytes have been consumed
+     * and the consumed part is at least half the buffer
      *
      * @returns boolean indicating whether to compact the buffer
      */
     canCompact(): boolean {
-        return this.bufferIndex > this.maxBufferSize
+        // Compacting copies everything not yet consumed, so only do it once
+        // the consumed part is at least as large: otherwise a large buffered
+        // input is copied again every maxBufferSize bytes (quadratic).
+        return (
+            this.bufferIndex > this.maxBufferSize &&
+            this.bufferIndex * 2 >= this.buffer.length
+        )
     }
 
     /**
