@@ -344,6 +344,41 @@ export abstract class YamlEntity<T> {
         if (!this.consumed) await this.readAsync()
     }
 
+    /**
+     * Runs a synchronous parse step, reading more input and retrying (from
+     * the same position) until enough input has arrived.
+     */
+    protected async retryAsync<R>(step: () => R): Promise<R> {
+        while (true) {
+            const result = this.tryParse(() => ({ value: step() }))
+            if (result !== undefined) return result.value
+            // At EOF the step raises its usual error instead of retrying
+            if (this.buffer.atEof()) return step()
+            await this.buffer.readStreamAsync()
+        }
+    }
+
+    /**
+     * Advances a restartable member generator (`members()`, `items()` or
+     * `documents()`), reading more input until the next member has started.
+     *
+     * @param generator - The generator to advance
+     * @param restart - Creates a fresh generator after a failed attempt; the
+     * buffer has been rewound to the same member boundary
+     */
+    protected async nextAsync<I>(
+        generator: Generator<I>,
+        restart: () => Generator<I>,
+    ): Promise<IteratorResult<I>> {
+        while (true) {
+            const next = this.tryParse(() => generator.next())
+            if (next !== undefined) return next
+            if (this.buffer.atEof()) return restart().next()
+            await this.buffer.readStreamAsync()
+            generator = restart()
+        }
+    }
+
     tryParse<R = this>(cb: (entity: this) => R): R | undefined {
         this.buffer.locked = true
         return this.buffer.resetOnFail(
@@ -385,6 +420,23 @@ export abstract class YamlEntity<T> {
     ): AsyncGenerator<Uint8Array> {
         return yamlStreamStringifyBytesAsync(value, options)
     }
+}
+
+/** Marks the end of a collection's members in the async read loops below. */
+const END = Symbol('end')
+
+/**
+ * Where a collection's member generator has got to. Kept on the entity, not
+ * in generator locals, so a generator restarted after more input arrives
+ * carries on from the same member instead of from the start.
+ */
+type CollectionProgress = {
+    /** Flow style: the opening bracket has been consumed */
+    opened: boolean
+    /** Block style: indentation of the members, once known */
+    childIndent: number
+    /** Block style: the inline first member (after "- ") has started */
+    inlineDone: boolean
 }
 
 // ─── YamlComment ─────────────────────────────────────────────────────────────
@@ -1066,6 +1118,11 @@ export class YamlMapping extends YamlEntity<Record<string, unknown>> {
     private parentIndent: number
     private style: 'block' | 'flow'
     private inline: boolean
+    private progress: CollectionProgress = {
+        opened: false,
+        childIndent: -1,
+        inlineDone: false,
+    }
 
     constructor(
         buffer?: ByteBuffer | ByteStream,
@@ -1090,7 +1147,13 @@ export class YamlMapping extends YamlEntity<Record<string, unknown>> {
     }
 
     private *flowMembers(): Generator<YamlMappingMember> {
-        this.buffer.next() // consume {
+        if (this.progress.opened) {
+            // Resumed after a member: its separator has not been read yet
+            skipFlowWhitespace(this.buffer)
+            if (this.buffer.peek() === B.comma) this.buffer.next()
+        } else {
+            this.buffer.next() // consume {
+        }
         skipFlowWhitespace(this.buffer)
 
         if (this.buffer.peek() === B.rightBrace) {
@@ -1113,6 +1176,7 @@ export class YamlMapping extends YamlEntity<Record<string, unknown>> {
             // In flow context, YamlValue handles key consumption
             const value = new YamlValue(this.buffer, -1, true, false, key)
 
+            this.progress.opened = true
             yield { key, value }
 
             value.consume()
@@ -1127,13 +1191,11 @@ export class YamlMapping extends YamlEntity<Record<string, unknown>> {
     }
 
     private *blockMembers(): Generator<YamlMappingMember> {
-        let childIndent = -1
-        let isFirstItem = true
+        let childIndent = this.progress.childIndent
 
         while (true) {
             // For inline first item (mid-line after "- "), skip indent checks
-            if (isFirstItem && this.inline) {
-                isFirstItem = false
+            if (this.inline && !this.progress.inlineDone) {
                 // We're mid-line. Parse key directly.
                 const key = new YamlScalar(
                     this.buffer,
@@ -1148,12 +1210,12 @@ export class YamlMapping extends YamlEntity<Record<string, unknown>> {
                     key,
                 )
 
+                this.progress.inlineDone = true
                 yield { key, value }
                 value.consume()
                 continue
             }
 
-            isFirstItem = false
             skipBlanksAndComments(this.buffer)
 
             const byte = this.buffer.peek()
@@ -1187,6 +1249,7 @@ export class YamlMapping extends YamlEntity<Record<string, unknown>> {
                 key,
             )
 
+            this.progress.childIndent = childIndent
             yield { key, value }
             value.consume()
         }
@@ -1216,6 +1279,50 @@ export class YamlMapping extends YamlEntity<Record<string, unknown>> {
         return this.membersAsync()
     }
 
+    /**
+     * Asynchronously reads the whole mapping, member by member. A member
+     * that is fully buffered is read synchronously; one that is not is read
+     * incrementally, so a refill re-parses at most the unfinished member.
+     */
+    async readAsync(): Promise<Record<string, unknown>> {
+        if (this.consumed)
+            throw new Error('YAML entity has already been consumed.')
+
+        const obj: Record<string, unknown> = {}
+        let members = this.members()
+
+        while (true) {
+            const saved = { ...this.progress }
+            const member = this.tryParse(() => {
+                const next = members.next()
+                if (next.done) return END
+                return [
+                    String(next.value.key.read()),
+                    next.value.value.readValue(),
+                ] as const
+            })
+
+            if (member === END) break
+            if (member !== undefined) {
+                obj[member[0]] = member[1]
+                continue
+            }
+
+            // Not buffered yet: undo the failed attempt's progress, restart
+            // at this member and read it incrementally.
+            this.progress = saved
+            const restart = () => (members = this.members())
+            const next = await this.nextAsync(restart(), restart)
+            if (next.done) break
+
+            const key = String(await next.value.key.readAsync())
+            obj[key] = await next.value.value.readValueAsync()
+        }
+
+        this.consumed = true
+        return obj
+    }
+
     protected parse(): Record<string, unknown> {
         const obj: Record<string, unknown> = {}
         for (const { key, value } of this.members()) {
@@ -1232,6 +1339,11 @@ export class YamlSequence extends YamlEntity<unknown[]> {
     private parentIndent: number
     private style: 'block' | 'flow'
     private inline: boolean
+    private progress: CollectionProgress = {
+        opened: false,
+        childIndent: -1,
+        inlineDone: false,
+    }
 
     constructor(
         buffer?: ByteBuffer | ByteStream,
@@ -1256,7 +1368,13 @@ export class YamlSequence extends YamlEntity<unknown[]> {
     }
 
     private *flowItems(): Generator<YamlValue> {
-        this.buffer.next() // consume [
+        if (this.progress.opened) {
+            // Resumed after an item: its separator has not been read yet
+            skipFlowWhitespace(this.buffer)
+            if (this.buffer.peek() === B.comma) this.buffer.next()
+        } else {
+            this.buffer.next() // consume [
+        }
         skipFlowWhitespace(this.buffer)
 
         if (this.buffer.peek() === B.rightSquare) {
@@ -1275,6 +1393,7 @@ export class YamlSequence extends YamlEntity<unknown[]> {
             }
 
             const value = new YamlValue(this.buffer, -1, true)
+            this.progress.opened = true
             yield value
             value.consume()
 
@@ -1287,14 +1406,11 @@ export class YamlSequence extends YamlEntity<unknown[]> {
     }
 
     private *blockItems(): Generator<YamlValue> {
-        let childIndent = -1
-        let isFirstItem = true
+        let childIndent = this.progress.childIndent
 
         while (true) {
             // For inline first item (mid-line after "- "), handle the dash directly
-            if (isFirstItem && this.inline) {
-                isFirstItem = false
-
+            if (this.inline && !this.progress.inlineDone) {
                 // We're already past parent's "- ", now at the nested "- "
                 if (this.buffer.peek() !== B.dash) return
 
@@ -1316,6 +1432,7 @@ export class YamlSequence extends YamlEntity<unknown[]> {
                         this.parentIndent,
                         false,
                     )
+                    this.progress.inlineDone = true
                     yield value
                     value.consume()
                 } else {
@@ -1325,13 +1442,13 @@ export class YamlSequence extends YamlEntity<unknown[]> {
                         false,
                         true,
                     )
+                    this.progress.inlineDone = true
                     yield value
                     value.consume()
                 }
                 continue
             }
 
-            isFirstItem = false
             skipBlanksAndComments(this.buffer)
 
             const byte = this.buffer.peek()
@@ -1384,6 +1501,7 @@ export class YamlSequence extends YamlEntity<unknown[]> {
                     itemParentIndent,
                     false,
                 )
+                this.progress.childIndent = childIndent
                 yield value
                 value.consume()
             } else {
@@ -1393,6 +1511,7 @@ export class YamlSequence extends YamlEntity<unknown[]> {
                     false,
                     true,
                 )
+                this.progress.childIndent = childIndent
                 yield value
                 value.consume()
             }
@@ -1423,6 +1542,45 @@ export class YamlSequence extends YamlEntity<unknown[]> {
         return this.itemsAsync()
     }
 
+    /**
+     * Asynchronously reads the whole sequence, item by item. An item that is
+     * fully buffered is read synchronously; one that is not is read
+     * incrementally, so a refill re-parses at most the unfinished item.
+     */
+    async readAsync(): Promise<unknown[]> {
+        if (this.consumed)
+            throw new Error('YAML entity has already been consumed.')
+
+        const arr: unknown[] = []
+        let items = this.items()
+
+        while (true) {
+            const saved = { ...this.progress }
+            const item = this.tryParse(() => {
+                const next = items.next()
+                return next.done ? END : { value: next.value.readValue() }
+            })
+
+            if (item === END) break
+            if (item !== undefined) {
+                arr.push(item.value)
+                continue
+            }
+
+            // Not buffered yet: undo the failed attempt's progress, restart
+            // at this item and read it incrementally.
+            this.progress = saved
+            const restart = () => (items = this.items())
+            const next = await this.nextAsync(restart(), restart)
+            if (next.done) break
+
+            arr.push(await next.value.readValueAsync())
+        }
+
+        this.consumed = true
+        return arr
+    }
+
     protected parse(): unknown[] {
         const arr: unknown[] = []
         for (const value of this) {
@@ -1436,6 +1594,41 @@ export class YamlSequence extends YamlEntity<unknown[]> {
 
 export class YamlDocument extends YamlEntity<unknown> {
     protected parse(): unknown {
+        if (this.parseStart()) return null
+
+        const value = new YamlValue(this.buffer, -1, false)
+        const result = value.readValue()
+
+        this.parseEnd()
+        return result
+    }
+
+    /**
+     * Asynchronously reads the document. The document's value is read
+     * incrementally, so a refill does not re-parse the whole document.
+     */
+    async readAsync(): Promise<unknown> {
+        if (this.consumed)
+            throw new Error('YAML entity has already been consumed.')
+
+        let result: unknown = null
+        if (!(await this.retryAsync(() => this.parseStart()))) {
+            const value = new YamlValue(this.buffer, -1, false)
+            result = await value.readValueAsync()
+            await this.retryAsync(() => this.parseEnd())
+        }
+
+        this.consumed = true
+        return result
+    }
+
+    /**
+     * Reads up to the document's value: blank lines, comments and an
+     * optional `---` marker.
+     *
+     * @returns True if the document is empty
+     */
+    private parseStart(): boolean {
         skipBlanksAndComments(this.buffer)
 
         // Consume optional --- marker
@@ -1451,14 +1644,14 @@ export class YamlDocument extends YamlEntity<unknown> {
 
         // Check for empty document
         const byte = this.buffer.peek()
-        if (byte === null) return null
+        if (byte === null) return true
 
         const marker = isDocumentMarker(this.buffer)
-        if (marker === 'end' || marker === 'start') return null
+        return marker === 'end' || marker === 'start'
+    }
 
-        const value = new YamlValue(this.buffer, -1, false)
-        const result = value.readValue()
-
+    /** Reads what follows the document's value: an optional `...` marker. */
+    private parseEnd(): void {
         // Consume optional ... marker
         skipBlanksAndComments(this.buffer)
         if (isDocumentMarker(this.buffer) === 'end') {
@@ -1468,8 +1661,6 @@ export class YamlDocument extends YamlEntity<unknown> {
             if (!isAtNewlineOrEof(this.buffer)) consumeRestOfLine(this.buffer)
             else consumeNewline(this.buffer)
         }
-
-        return result
     }
 }
 
@@ -1506,6 +1697,39 @@ export class YamlStream extends YamlEntity<unknown[]> {
     }
     [Symbol.asyncIterator]() {
         return this.documentsAsync()
+    }
+
+    /**
+     * Asynchronously reads every document, one at a time, so a refill
+     * re-parses at most the unfinished document's current member.
+     */
+    async readAsync(): Promise<unknown[]> {
+        if (this.consumed)
+            throw new Error('YAML entity has already been consumed.')
+
+        const docs: unknown[] = []
+        let documents = this.documents()
+
+        while (true) {
+            const doc = this.tryParse(() => {
+                const next = documents.next()
+                return next.done ? END : { value: next.value.read() }
+            })
+
+            if (doc === END) break
+            if (doc !== undefined) {
+                docs.push(doc.value)
+                continue
+            }
+
+            const restart = () => (documents = this.documents())
+            const next = await this.nextAsync(restart(), restart)
+            if (next.done) break
+            docs.push(await next.value.readAsync())
+        }
+
+        this.consumed = true
+        return docs
     }
 
     protected parse(): unknown[] {
