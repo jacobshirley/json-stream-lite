@@ -606,6 +606,10 @@ export class JsonString<T extends string = string> extends JsonEntity<T> {
                         bytes.push(BYTE_MAP.tab) // tab
                         this.buffer.next() // consume escaped character
                         break
+                    case BYTE_MAP.slash:
+                        bytes.push(BYTE_MAP.slash) // solidus
+                        this.buffer.next() // consume escaped character
+                        break
                     case BYTE_MAP.u:
                         // Unicode escape sequence \uXXXX
                         this.buffer.next() // consume 'u'
@@ -629,8 +633,19 @@ export class JsonString<T extends string = string> extends JsonEntity<T> {
                             if (charCode < 0x80) {
                                 bytes.push(charCode)
                             } else {
+                                // A high surrogate followed by a \u low
+                                // surrogate escape is one character outside
+                                // the BMP (e.g. "\ud83d\ude00"); decoding
+                                // the halves separately gives two U+FFFD.
+                                const low =
+                                    this.peekLowSurrogateEscape(charCode)
+                                let char = String.fromCharCode(charCode)
+                                if (low !== undefined) {
+                                    for (let i = 0; i < 6; i++)
+                                        this.buffer.next()
+                                    char = String.fromCharCode(charCode, low)
+                                }
                                 // UTF-8 encode the character
-                                const char = String.fromCharCode(charCode)
                                 const encoded = new TextEncoder().encode(char)
                                 bytes.push(...encoded)
                             }
@@ -665,6 +680,32 @@ export class JsonString<T extends string = string> extends JsonEntity<T> {
             const result = new Uint8Array(bytes)
             yield result
         }
+    }
+
+    /**
+     * If `charCode` is a high surrogate and the next six bytes are a `\uXXXX`
+     * escape for a low surrogate, returns that low surrogate without
+     * consuming anything.
+     */
+    private peekLowSurrogateEscape(charCode: number): number | undefined {
+        if (charCode < 0xd800 || charCode > 0xdbff) return undefined
+        if (
+            this.buffer.peek() !== BYTE_MAP.backslash ||
+            this.buffer.peek(1) !== BYTE_MAP.u
+        ) {
+            return undefined
+        }
+
+        let hex = ''
+        for (let i = 2; i < 6; i++) {
+            const byte = this.buffer.peek(i)
+            if (byte === null) return undefined
+            hex += String.fromCharCode(byte)
+        }
+        if (!/^[0-9a-fA-F]{4}$/.test(hex)) return undefined
+
+        const low = parseInt(hex, 16)
+        return low >= 0xdc00 && low <= 0xdfff ? low : undefined
     }
 
     /**
