@@ -215,9 +215,9 @@ json-stream-lite reads and writes JSON as defined by [RFC 8259](https://www.rfc-
 
 ### Parser leniencies
 
-- **Comments**: JSONC comments (`//` and `/* */`) are accepted around values, so the same parser reads JSON and JSONC.
+- **Comments and trailing commas**: JSONC comments (`//` and `/* */`) are accepted around values and before a closing bracket, and so is a trailing comma after the last item or member (`[1, 2,]`). The same parser reads JSON and JSONC, including the stringifier's `jsonc: true` output.
 - **Byte order mark**: a UTF-8 BOM at the very start of the input is ignored, as RFC 8259 section 8.1 allows.
-- **Separators**: commas and colons are not validated. Missing, leading or repeated commas (`[1 2]`, `[,1]`, `[1,,2]`) and a missing colon (`{"a" 1}`) are accepted. A trailing comma is accepted after the last object member, but not after the last array item (`[1,]` throws).
+- **Separators**: commas and colons are not validated. Missing, leading or repeated commas (`[1 2]`, `[,1]`, `[1,,2]`) and a missing colon (`{"a" 1}`) are accepted.
 - **Trailing content**: only the first value is read. Anything after it is not checked (`{} x` reads `{}`, and `truex` reads `true`).
 - **Numbers**: the number grammar is not enforced. Leading zeros (`01`) and a trailing decimal point (`1.`) are accepted, and malformed numbers such as `-` or `1e` read as `NaN`. Numbers are JavaScript numbers, so integers beyond 2^53 lose precision and exponents that overflow become `Infinity`, as with `JSON.parse`.
 - **Strings**: unescaped control characters (such as a raw tab or newline) are accepted. Unknown escapes (`\x`) are dropped, and a `\u` escape is not checked for valid hex digits. Invalid UTF-8 and lone surrogate escapes (`\ud800`) are replaced with U+FFFD.
@@ -228,7 +228,8 @@ json-stream-lite reads and writes JSON as defined by [RFC 8259](https://www.rfc-
 
 - **Escaping**: `"`, `\\` and control characters are escaped (using `\n`, `\t` and so on where available, otherwise `\u00XX`). `/` and non-ASCII characters, including U+2028 and U+2029, are written as-is.
 - **Lone surrogates**: unpaired surrogates in strings are written as-is, and `jsonStreamStringifyBytes` encodes them as U+FFFD. `JSON.stringify` escapes them (`\ud800`) instead.
-- **Values with no JSON representation**: as with `JSON.stringify`, `NaN` and `±Infinity` are written as `null`. `undefined` and functions are left out of objects and written as `null` in arrays. A top-level `undefined` produces no output.
+- **Values with no JSON representation**: as with `JSON.stringify`, `NaN` and `±Infinity` are written as `null`. `undefined`, functions and symbols are left out of objects and written as `null` in arrays, and at the top level produce no output. A BigInt throws a `TypeError` unless `toJSON` or the replacer converts it.
+- **Replacer**: as with `JSON.stringify`, a function is called with each key and value (with the containing object as `this`) after `toJSON`, and an array lists the object properties to write.
 - **`toJSON` and `toString`**: a `toJSON()` method is used when present. Otherwise an object with its own `toString()` (anything but the default `Object` and `Array` ones) is written as that string, for example class instances and boxed numbers (`new Number(5)` gives `"5"`). `JSON.stringify` would write their properties or the number.
 - **Indentation**: `indent` is a number of spaces. Strings such as `'\t'` are not supported.
 - **JSONC**: `jsonc: true` adds a trailing comma after the last item of every object and array, which is not valid JSON, and `comments` writes comments when indenting.
