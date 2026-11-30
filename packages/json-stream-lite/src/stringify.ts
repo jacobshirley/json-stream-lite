@@ -84,26 +84,95 @@ function* formatString(
 }
 
 /**
- * Determines if a value should be ignored during stringification.
- * Functions and undefined values are not valid in JSON.
- *
- * @param value - The value to check
- * @returns True if the value should be ignored
+ * How a replacer argument applies, as in `JSON.stringify`: a function
+ * transforms each value, an array lists the object properties to include.
  */
-function shouldIgnore(value: unknown): boolean {
-    return typeof value === 'function' || value === undefined
+type StringifyContext = {
+    replacerFn?: (this: unknown, key: string, value: unknown) => unknown
+    propertyList?: string[]
+    options?: JsonStreamStringifyOptions
+}
+
+function createContext(
+    replacer: unknown,
+    options: JsonStreamStringifyOptions | undefined,
+): StringifyContext {
+    if (typeof replacer === 'function') {
+        return {
+            replacerFn: replacer as StringifyContext['replacerFn'],
+            options,
+        }
+    }
+    if (Array.isArray(replacer)) {
+        // Strings and numbers (or their wrapper objects) name properties
+        const propertyList: string[] = []
+        for (const item of replacer) {
+            if (
+                typeof item === 'string' ||
+                typeof item === 'number' ||
+                item instanceof String ||
+                item instanceof Number
+            ) {
+                const key = String(item)
+                if (!propertyList.includes(key)) propertyList.push(key)
+            }
+        }
+        return { propertyList, options }
+    }
+    return { options }
 }
 
 /**
- * Type guard to check if an object has a custom toJSON method.
+ * Whether a value has no JSON representation (undefined, functions and
+ * symbols). Such values are left out of objects and written as `null` in
+ * arrays.
  *
- * @param value - The object to check
- * @returns True if the object has a toJSON method
+ * @param value - The value to check
+ * @returns True if the value has no JSON representation
  */
-function hasCustomToJsonFunction(
-    value: object,
-): value is { toJSON: () => unknown } {
-    return 'toJSON' in value && typeof (value as any).toJSON === 'function'
+function hasNoJsonValue(value: unknown): boolean {
+    return (
+        value === undefined ||
+        typeof value === 'function' ||
+        typeof value === 'symbol'
+    )
+}
+
+/**
+ * Works out the value to write for `holder[key]`, in the same order as
+ * `JSON.stringify`: `toJSON(key)` first, then the replacer function (called
+ * with `holder` as `this`). An object with its own `toString()` is then
+ * written as that string.
+ */
+function resolveValue(
+    holder: unknown,
+    key: string,
+    value: unknown,
+    context: StringifyContext,
+): unknown {
+    if (
+        (typeof value === 'object' && value !== null) ||
+        typeof value === 'bigint'
+    ) {
+        const toJSON = (value as { toJSON?: unknown }).toJSON
+        if (typeof toJSON === 'function') {
+            value = toJSON.call(value, key)
+        }
+    }
+
+    if (context.replacerFn) {
+        value = context.replacerFn.call(holder, key, value)
+    }
+
+    if (
+        value &&
+        typeof value === 'object' &&
+        hasCustomToStringFunction(value)
+    ) {
+        value = value.toString()
+    }
+
+    return value
 }
 
 /**
@@ -148,38 +217,26 @@ function* emitComments(
 }
 
 /**
- * Internal recursive function that stringifies a value with depth tracking.
- * Handles all JSON types including primitives, arrays, and objects.
+ * Internal recursive function that stringifies an already resolved value
+ * (see {@link resolveValue}) with depth tracking.
  *
  * @param value - The value to stringify
- * @param replacer - Optional replacer function for value transformation
+ * @param context - Replacer and options
  * @param indent - Number of spaces for indentation (0 for compact)
  * @param currentDepth - Current nesting depth for indentation
  * @param start - Indicates if this is the start of the stringification
- * @param options - Stringification options
  * @param currentPath - Current dot-notation path for comment matching
  * @yields String chunks representing the JSON output
  */
-function* jsonStreamStringifyWithDepth(
+function* stringifyValue(
     value: unknown,
-    replacer?: any,
+    context: StringifyContext,
     indent: number = 0,
     currentDepth: number = 0,
     start: boolean = true,
-    options?: JsonStreamStringifyOptions,
     currentPath: string = '',
 ): Generator<string> {
-    if (replacer) {
-        value = replacer('', value)
-    }
-
-    if (value && typeof value === 'object') {
-        if (hasCustomToJsonFunction(value)) {
-            value = value.toJSON()
-        } else if (hasCustomToStringFunction(value)) {
-            value = value.toString()
-        }
-    }
+    const options = context.options
 
     // If this is the first call and indenting, add initial indentation
     if (start && indent > 0 && currentDepth > 0) {
@@ -194,6 +251,9 @@ function* jsonStreamStringifyWithDepth(
         yield Number.isFinite(value) ? value.toString() : 'null'
     } else if (typeof value === 'string') {
         yield* formatString(value, options?.stringChunkSize)
+    } else if (typeof value === 'bigint') {
+        // As JSON.stringify: JSON has no BigInt type
+        throw new TypeError('Do not know how to serialize a BigInt')
     } else if (Array.isArray(value)) {
         const len = value.length
         const valueIndent = indent * (currentDepth + 1)
@@ -203,7 +263,7 @@ function* jsonStreamStringifyWithDepth(
         yield '['
 
         for (let i = 0; i < len; i++) {
-            const next = value[i]
+            const next = resolveValue(value, String(i), value[i], context)
             const isLast = i === len - 1
 
             if (i > 0) {
@@ -217,20 +277,19 @@ function* jsonStreamStringifyWithDepth(
                 yield valueIndentStr
             }
 
-            if (shouldIgnore(next)) {
+            if (hasNoJsonValue(next)) {
                 yield 'null'
                 if (isLast && isJsonc) yield ','
                 continue
             }
 
             const itemPath = currentPath ? `${currentPath}[${i}]` : `[${i}]`
-            yield* jsonStreamStringifyWithDepth(
+            yield* stringifyValue(
                 next,
-                replacer,
+                context,
                 indent > 0 ? indent : 0,
                 currentDepth + 1,
                 false,
-                options,
                 itemPath,
             )
 
@@ -243,26 +302,21 @@ function* jsonStreamStringifyWithDepth(
 
         yield ']'
     } else if (typeof value === 'object') {
-        const keys = Object.keys(value as Record<string, unknown>)
-        const len = keys.length
+        const object = value as Record<string, unknown>
+        const keys = context.propertyList ?? Object.keys(object)
         const valueIndent = indent * (currentDepth + 1)
         const valueIndentStr = indent > 0 ? ' '.repeat(valueIndent) : ''
         const isJsonc = options?.jsonc === true
+
         let count = 0
-        // Count non-ignored keys for trailing comma logic
-        const validKeys = keys.filter(
-            (k) => !shouldIgnore((value as Record<string, unknown>)[k]),
-        )
-        const totalValid = validKeys.length
 
         yield '{'
 
-        for (let i = 0; i < len; i++) {
-            const key = keys[i]
-
-            const next = (value as Record<string, unknown>)[key]
-
-            if (shouldIgnore(next)) {
+        // Members are resolved one at a time, in order, so a replacer is
+        // called depth-first as with JSON.stringify.
+        for (const key of keys) {
+            const next = resolveValue(object, key, object[key], context)
+            if (hasNoJsonValue(next)) {
                 continue
             }
 
@@ -280,22 +334,22 @@ function* jsonStreamStringifyWithDepth(
 
             yield* formatString(key, options?.stringChunkSize)
             yield `:${indent > 0 ? ' ' : ''}`
-            yield* jsonStreamStringifyWithDepth(
+            yield* stringifyValue(
                 next,
-                replacer,
+                context,
                 indent > 0 ? indent : 0,
                 currentDepth + 1,
                 false,
-                options,
                 memberPath,
             )
 
             count++
-
-            if (count === totalValid && isJsonc) yield ','
         }
 
-        if (indent > 0 && len > 0) {
+        // JSONC: trailing comma after the last member that was written
+        if (count > 0 && isJsonc) yield ','
+
+        if (indent > 0 && count > 0) {
             yield '\n' + ' '.repeat(indent * currentDepth)
         }
 
@@ -327,14 +381,21 @@ export function jsonStreamStringify(
     indent: number = 0,
     options?: JsonStreamStringifyOptions,
 ): Generator<string> {
-    return jsonStreamStringifyWithDepth(
-        value,
-        replacer,
-        indent,
-        0,
-        true,
-        options,
-    )
+    return jsonStreamStringifyRoot(value, replacer, indent, options)
+}
+
+function* jsonStreamStringifyRoot(
+    value: unknown,
+    replacer: unknown,
+    indent: number,
+    options: JsonStreamStringifyOptions | undefined,
+): Generator<string> {
+    const context = createContext(replacer, options)
+    // As JSON.stringify, the root is resolved with key '' on a wrapper object
+    const resolved = resolveValue({ '': value }, '', value, context)
+    // A root with no JSON representation (e.g. undefined) produces no output
+    if (hasNoJsonValue(resolved)) return
+    yield* stringifyValue(resolved, context, indent, 0, true)
 }
 
 /**
@@ -379,19 +440,23 @@ export async function* jsonStreamStringifyAsync(
     indent: number = 0,
     options?: JsonStreamStringifyOptions,
 ): AsyncGenerator<string> {
+    const context = createContext(replacer, options)
+
     yield '['
     if (indent > 0) yield '\n'
 
     let isFirst = true
+    let index = 0
     for await (const item of value) {
-        const stringGenerator = jsonStreamStringifyWithDepth(
-            item,
-            replacer,
-            indent,
-            1,
-            true,
-            options,
-        )
+        // Each item is resolved as an array element, with its index as key.
+        // There is no array to pass as the replacer's `this`.
+        const resolved = resolveValue(undefined, String(index++), item, context)
+        const stringGenerator = hasNoJsonValue(resolved)
+            ? (function* () {
+                  if (indent > 0) yield ' '.repeat(indent)
+                  yield 'null'
+              })()
+            : stringifyValue(resolved, context, indent, 1, true)
 
         if (!isFirst) {
             yield ','
