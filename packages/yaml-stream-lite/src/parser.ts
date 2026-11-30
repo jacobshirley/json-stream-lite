@@ -50,6 +50,49 @@ const B = {
 
 // ─── Helpers ─────────────────────────────────────────────────────────────────
 
+/**
+ * Sets an own, enumerable property. Plain assignment would treat a key named
+ * `__proto__` as the prototype setter instead of creating a property.
+ */
+function setOwnProperty(obj: object, key: string, value: unknown): void {
+    if (key === '__proto__') {
+        Object.defineProperty(obj, key, {
+            value,
+            writable: true,
+            enumerable: true,
+            configurable: true,
+        })
+    } else {
+        ;(obj as Record<string, unknown>)[key] = value
+    }
+}
+
+/**
+ * If `code` is a high surrogate and the next six bytes are a `\uXXXX`
+ * escape for a low surrogate, returns that low surrogate without consuming
+ * anything.
+ */
+function peekLowSurrogateEscape(
+    buffer: ByteBuffer,
+    code: number,
+): number | undefined {
+    if (code < 0xd800 || code > 0xdbff) return undefined
+    if (buffer.peek() !== B.backslash || buffer.peek(1) !== B.u) {
+        return undefined
+    }
+
+    let hex = ''
+    for (let i = 2; i < 6; i++) {
+        const byte = buffer.peek(i)
+        if (byte === null) return undefined
+        hex += String.fromCharCode(byte)
+    }
+    if (!/^[0-9a-fA-F]{4}$/.test(hex)) return undefined
+
+    const low = parseInt(hex, 16)
+    return low >= 0xdc00 && low <= 0xdfff ? low : undefined
+}
+
 function isDigit(byte: number | null): boolean {
     return byte !== null && byte >= B.zero && byte <= B.nine
 }
@@ -559,9 +602,17 @@ export class YamlScalar extends YamlEntity<string | number | boolean | null> {
                             this.buffer.next(),
                         ]
                         const code = parseInt(String.fromCharCode(...hex), 16)
-                        const enc = new TextEncoder().encode(
-                            String.fromCodePoint(code),
-                        )
+                        // A high surrogate followed by a \u low surrogate
+                        // escape is one character outside the BMP (e.g.
+                        // "\ud83d\ude00"); encoding the halves separately
+                        // gives two U+FFFD.
+                        const low = peekLowSurrogateEscape(this.buffer, code)
+                        let char = String.fromCodePoint(code)
+                        if (low !== undefined) {
+                            for (let i = 0; i < 6; i++) this.buffer.next()
+                            char = String.fromCharCode(code, low)
+                        }
+                        const enc = new TextEncoder().encode(char)
                         bytes.push(...enc)
                         break
                     }
@@ -1220,7 +1271,7 @@ export class YamlMapping extends YamlEntity<Record<string, unknown>> {
         const obj: Record<string, unknown> = {}
         for (const { key, value } of this.members()) {
             const k = String(key.read())
-            obj[k] = value.readValue()
+            setOwnProperty(obj, k, value.readValue())
         }
         return obj
     }
