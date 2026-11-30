@@ -126,8 +126,17 @@ export class ByteBuffer {
             this.asyncIterator = this.asyncIterable[Symbol.asyncIterator]()
         }
 
+        // Everything from bufferIndex on is parsed again after this read; when
+        // readAsync() retries a whole document that is all of it. Reading at
+        // least that many new bytes grows the buffer geometrically, so a large
+        // document is re-parsed O(log n) times instead of once per chunk.
+        const pending = this.length - this.bufferIndex
+        const target = this.allowBufferToBeExceeded
+            ? Math.max(this.maxBufferSize, this.length + pending)
+            : this.maxBufferSize
+
         let processed = false
-        while (this.length < this.maxBufferSize || !processed) {
+        while (this.length < target || !processed) {
             processed = true
             const next = await this.asyncIterator.next()
 
