@@ -332,6 +332,66 @@ export abstract class JsonEntity<T> {
     }
 
     /**
+     * If only whitespace and comments stand between the current position and
+     * `close` (a closing bracket), consumes up to and including `close`.
+     * Otherwise consumes nothing, so comments before a value stay available
+     * through its `preComments`.
+     *
+     * This lets a collection end after a trailing comma (JSONC) or a comment.
+     *
+     * @param close - The closing bracket byte
+     * @returns True if the closing bracket was consumed
+     */
+    protected consumeClosing(close: number): boolean {
+        let offset = 0
+        while (true) {
+            const byte = this.buffer.peek(offset)
+
+            if (isWhitespace(byte)) {
+                offset++
+                continue
+            }
+
+            if (byte === BYTE_MAP.slash) {
+                const next = this.buffer.peek(offset + 1)
+                if (next === BYTE_MAP.slash) {
+                    // Line comment: runs to the end of the line
+                    offset += 2
+                    let b = this.buffer.peek(offset)
+                    while (b !== null && b !== BYTE_MAP.lineFeed) {
+                        b = this.buffer.peek(++offset)
+                    }
+                    continue
+                }
+                if (next === BYTE_MAP.asterisk) {
+                    // Block comment: runs to the closing */
+                    offset += 2
+                    while (
+                        !(
+                            this.buffer.peek(offset) === BYTE_MAP.asterisk &&
+                            this.buffer.peek(offset + 1) === BYTE_MAP.slash
+                        )
+                    ) {
+                        if (this.buffer.peek(offset) === null) return false
+                        offset++
+                    }
+                    offset += 2
+                    continue
+                }
+            }
+
+            if (byte !== close) {
+                return false
+            }
+
+            for (let i = 0; i <= offset; i++) {
+                this.buffer.next()
+            }
+            return true
+        }
+    }
+
+    /**
      * Reads and parses the entity, consuming it in the process.
      *
      * @returns The parsed value
@@ -1103,6 +1163,12 @@ export class JsonObject<T extends object = any> extends JsonEntity<T> {
                 this.skipWhitespace()
             }
 
+            // A trailing comma (JSONC) or a comment before the closing brace
+            if (this.consumeClosing(BYTE_MAP.rightBrace)) {
+                this.consumed = true
+                return
+            }
+
             if (this.buffer.peek() === null) {
                 throw new Error('Unterminated object in JSON input.')
             }
@@ -1221,6 +1287,12 @@ export class JsonArray<T = any> extends JsonEntity<T[]> {
             if (this.buffer.peek() === BYTE_MAP.comma) {
                 this.buffer.next() // consume ,
                 this.skipWhitespace()
+            }
+
+            // A trailing comma (JSONC) or a comment before the closing bracket
+            if (this.consumeClosing(BYTE_MAP.rightSquare)) {
+                this.consumed = true
+                return
             }
 
             const valueObject = new JsonValue<T>(this.buffer)
