@@ -7,6 +7,9 @@ import {
 import type { ByteStream, StreamInput } from './types.js'
 import { bytesToString, stringToBytes } from './utils.js'
 
+/** Initial capacity of a ByteBuffer, in bytes */
+const INITIAL_CAPACITY = 1024
+
 /**
  * Converts a ReadableStream into an AsyncIterable.
  *
@@ -50,8 +53,13 @@ export class ByteBuffer {
     protected inputOffset: number = 0
     /** Number of outputs generated */
     protected outputOffset: number = 0
-    /** Buffer holding input items */
-    protected buffer: number[] = []
+    /**
+     * Bytes held in the buffer. Only the first `size` bytes are in use; the
+     * rest is spare capacity, so feeding a chunk is a single copy.
+     */
+    protected buffer: Uint8Array = new Uint8Array(INITIAL_CAPACITY)
+    /** Number of bytes in use at the start of `buffer` */
+    protected size: number = 0
     /** Whether the start of the input has been checked for a byte order mark */
     private bomChecked: boolean = false
     /** Optional async iterable input source */
@@ -156,7 +164,34 @@ export class ByteBuffer {
      * @returns The number of bytes in the buffer
      */
     get length(): number {
-        return this.buffer.length
+        return this.size
+    }
+
+    /** Makes room for `needed` bytes in total, growing geometrically. */
+    private ensureCapacity(needed: number): void {
+        if (needed <= this.buffer.length) return
+        const grown = new Uint8Array(Math.max(needed, this.buffer.length * 2))
+        grown.set(this.buffer.subarray(0, this.size))
+        this.buffer = grown
+    }
+
+    /**
+     * Appends bytes in one copy. Without `allowBufferToBeExceeded`, appends
+     * as many as fit in `maxBufferSize` and then throws, as push() does.
+     */
+    private append(bytes: Uint8Array): void {
+        if (!this.allowBufferToBeExceeded) {
+            const room = Math.max(0, this.maxBufferSize - this.size)
+            if (bytes.length > room) {
+                this.append(bytes.subarray(0, room))
+                throw new BufferSizeExceededError(
+                    'Buffer size exceeded maximum limit',
+                )
+            }
+        }
+        this.ensureCapacity(this.size + bytes.length)
+        this.buffer.set(bytes, this.size)
+        this.size += bytes.length
     }
 
     /**
@@ -173,17 +208,10 @@ export class ByteBuffer {
 
                 continue
             } else if (item instanceof Uint8Array) {
-                for (const subItem of item) {
-                    this.push(subItem)
-                }
-
+                this.append(item)
                 continue
             } else if (typeof item === 'string') {
-                const encoded = stringToBytes(item)
-                for (const byte of encoded) {
-                    this.push(byte)
-                }
-
+                this.append(stringToBytes(item))
                 continue
             }
 
@@ -192,15 +220,13 @@ export class ByteBuffer {
     }
 
     push(byte: number): void {
-        if (
-            !this.allowBufferToBeExceeded &&
-            this.buffer.length >= this.maxBufferSize
-        ) {
+        if (!this.allowBufferToBeExceeded && this.size >= this.maxBufferSize) {
             throw new BufferSizeExceededError(
                 'Buffer size exceeded maximum limit',
             )
         }
-        this.buffer.push(byte)
+        this.ensureCapacity(this.size + 1)
+        this.buffer[this.size++] = byte
     }
 
     /**
@@ -208,7 +234,7 @@ export class ByteBuffer {
      * @returns True if buffer index is at or beyond the end of the buffer
      *       */
     atEnd(): boolean {
-        return this.bufferIndex >= this.buffer.length
+        return this.bufferIndex >= this.size
     }
 
     /**
@@ -230,12 +256,12 @@ export class ByteBuffer {
     private skipByteOrderMark(): void {
         const BOM = [0xef, 0xbb, 0xbf]
 
-        while (this.buffer.length < BOM.length && !this.eof) {
+        while (this.size < BOM.length && !this.eof) {
             if (!this.readStream()) break
         }
 
         for (let i = 0; i < BOM.length; i++) {
-            if (i >= this.buffer.length) {
+            if (i >= this.size) {
                 if (this.eof) break
                 throw new NoMoreTokensError('No more items available')
             }
@@ -245,8 +271,9 @@ export class ByteBuffer {
             }
         }
 
-        if (this.buffer.length >= BOM.length) {
-            this.buffer.splice(0, BOM.length)
+        if (this.size >= BOM.length) {
+            this.buffer.copyWithin(0, BOM.length, this.size)
+            this.size -= BOM.length
         }
         this.bomChecked = true
     }
@@ -261,7 +288,7 @@ export class ByteBuffer {
     peek(ahead: number = 0): number | null {
         if (!this.bomChecked) this.skipByteOrderMark()
         const index = this.bufferIndex + ahead
-        if (index >= this.buffer.length) {
+        if (index >= this.size) {
             if (!this.eof) {
                 if (!this.readStream()) {
                     throw new NoMoreTokensError('No more items available')
@@ -283,7 +310,7 @@ export class ByteBuffer {
      */
     next(): number {
         if (!this.bomChecked) this.skipByteOrderMark()
-        if (this.bufferIndex >= this.buffer.length) {
+        if (this.bufferIndex >= this.size) {
             if (!this.eof && this.readStream()) {
                 return this.next()
             }
@@ -319,7 +346,21 @@ export class ByteBuffer {
      */
     compact(): void {
         if (!this.locked && this.bufferIndex > 0) {
-            this.buffer = this.buffer.slice(this.bufferIndex)
+            const remaining = this.size - this.bufferIndex
+            const capacity = Math.max(
+                remaining * 2,
+                this.maxBufferSize,
+                INITIAL_CAPACITY,
+            )
+            if (this.buffer.length > capacity * 2) {
+                // Release spare capacity left by a large burst of input
+                const smaller = new Uint8Array(capacity)
+                smaller.set(this.buffer.subarray(this.bufferIndex, this.size))
+                this.buffer = smaller
+            } else {
+                this.buffer.copyWithin(0, this.bufferIndex, this.size)
+            }
+            this.size = remaining
             this.bufferIndex = 0
         }
     }
@@ -337,7 +378,7 @@ export class ByteBuffer {
         // input is copied again every maxBufferSize bytes (quadratic).
         return (
             this.bufferIndex > this.maxBufferSize &&
-            this.bufferIndex * 2 >= this.buffer.length
+            this.bufferIndex * 2 >= this.size
         )
     }
 
@@ -378,16 +419,14 @@ export class ByteBuffer {
     toString(): string {
         return [
             'ByteBuffer {',
-            `  buffer: [${this.buffer.join(', ')}],`,
+            `  buffer: [${this.buffer.subarray(0, this.size).join(', ')}],`,
             `  bufferIndex: ${this.bufferIndex},`,
             `  inputOffset: ${this.inputOffset},`,
             `  outputOffset: ${this.outputOffset},`,
             `  eof: ${this.eof},`,
-            `  as string: ${bytesToString(new Uint8Array(this.buffer))}`,
+            `  as string: ${bytesToString(this.buffer.slice(0, this.size))}`,
             '  as string from bufferIndex: ' +
-                bytesToString(
-                    new Uint8Array(this.buffer.slice(this.bufferIndex)),
-                ),
+                bytesToString(this.buffer.slice(this.bufferIndex, this.size)),
             '}',
         ].join('\n')
     }
