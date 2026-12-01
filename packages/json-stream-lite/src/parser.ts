@@ -16,7 +16,7 @@ import {
     JsonPrimitive,
     StreamInput,
 } from './types.js'
-import { bytesToNumber, byteArrayToString, bytesToString } from './utils.js'
+import { byteArrayToString, bytesToString } from './utils.js'
 
 /**
  * Sets an own, enumerable property. Plain assignment would treat a member
@@ -361,52 +361,7 @@ export abstract class JsonEntity<T> {
      * @returns True if the closing bracket was consumed
      */
     protected consumeClosing(close: number): boolean {
-        let offset = 0
-        while (true) {
-            const byte = this.buffer.peek(offset)
-
-            if (isWhitespace(byte)) {
-                offset++
-                continue
-            }
-
-            if (byte === BYTE_MAP.slash) {
-                const next = this.buffer.peek(offset + 1)
-                if (next === BYTE_MAP.slash) {
-                    // Line comment: runs to the end of the line
-                    offset += 2
-                    let b = this.buffer.peek(offset)
-                    while (b !== null && b !== BYTE_MAP.lineFeed) {
-                        b = this.buffer.peek(++offset)
-                    }
-                    continue
-                }
-                if (next === BYTE_MAP.asterisk) {
-                    // Block comment: runs to the closing */
-                    offset += 2
-                    while (
-                        !(
-                            this.buffer.peek(offset) === BYTE_MAP.asterisk &&
-                            this.buffer.peek(offset + 1) === BYTE_MAP.slash
-                        )
-                    ) {
-                        if (this.buffer.peek(offset) === null) return false
-                        offset++
-                    }
-                    offset += 2
-                    continue
-                }
-            }
-
-            if (byte !== close) {
-                return false
-            }
-
-            for (let i = 0; i <= offset; i++) {
-                this.buffer.next()
-            }
-            return true
-        }
+        return consumeClosingIn(this.buffer, close)
     }
 
     /**
@@ -591,6 +546,111 @@ export abstract class JsonEntity<T> {
  * Represents a JSONC comment (single-line or block).
  * Parses lazily from the buffer — the comment text is only decoded when read().
  */
+/**
+ * If `charCode` is a high surrogate and the next six bytes are a `\uXXXX`
+ * escape for a low surrogate, returns that low surrogate without
+ * consuming anything.
+ */
+function peekLowSurrogateEscape(
+    buffer: ByteBuffer,
+    charCode: number,
+): number | undefined {
+    if (charCode < 0xd800 || charCode > 0xdbff) return undefined
+    if (buffer.peek() !== BYTE_MAP.backslash || buffer.peek(1) !== BYTE_MAP.u) {
+        return undefined
+    }
+
+    let hex = ''
+    for (let i = 2; i < 6; i++) {
+        const byte = buffer.peek(i)
+        if (byte === null) return undefined
+        hex += String.fromCharCode(byte)
+    }
+    if (!/^[0-9a-fA-F]{4}$/.test(hex)) return undefined
+
+    const low = parseInt(hex, 16)
+    return low >= 0xdc00 && low <= 0xdfff ? low : undefined
+}
+
+/**
+ * Decodes the escape sequence after a backslash in a JSON string, appending
+ * its UTF-8 bytes to `bytes`. Shared by JsonString and readDirectValue().
+ */
+function readEscape(buffer: ByteBuffer, bytes: number[]): void {
+    switch (buffer.peek()) {
+        case BYTE_MAP.quotes:
+            bytes.push(BYTE_MAP.quotes) // quotes
+            buffer.next() // consume escaped character
+            break
+        case BYTE_MAP.backslash:
+            bytes.push(BYTE_MAP.backslash) // backslash
+            buffer.next() // consume escaped character
+            break
+        case BYTE_MAP.b:
+            bytes.push(BYTE_MAP.backspace) // backspace
+            buffer.next() // consume escaped character
+            break
+        case BYTE_MAP.f:
+            bytes.push(BYTE_MAP.formFeed) // form feed
+            buffer.next() // consume escaped character
+            break
+        case BYTE_MAP.n:
+            bytes.push(BYTE_MAP.lineFeed) // line feed
+            buffer.next() // consume escaped character
+            break
+        case BYTE_MAP.r:
+            bytes.push(BYTE_MAP.carriageReturn) // carriage return
+            buffer.next() // consume escaped character
+            break
+        case BYTE_MAP.t:
+            bytes.push(BYTE_MAP.tab) // tab
+            buffer.next() // consume escaped character
+            break
+        case BYTE_MAP.slash:
+            bytes.push(BYTE_MAP.slash) // solidus
+            buffer.next() // consume escaped character
+            break
+        case BYTE_MAP.u:
+            // Unicode escape sequence \uXXXX
+            buffer.next() // consume 'u'
+            const hex1 = buffer.next()
+            const hex2 = buffer.next()
+            const hex3 = buffer.next()
+            const hex4 = buffer.next()
+
+            // Convert 4 hex digits to a character code
+            const hexString = String.fromCharCode(hex1, hex2, hex3, hex4)
+            const charCode = parseInt(hexString, 16)
+
+            if (!isNaN(charCode)) {
+                // For characters that fit in a single byte, push the byte
+                // For multi-byte UTF-8, we need to encode properly
+                if (charCode < 0x80) {
+                    bytes.push(charCode)
+                } else {
+                    // A high surrogate followed by a \u low
+                    // surrogate escape is one character outside
+                    // the BMP (e.g. "\ud83d\ude00"); decoding
+                    // the halves separately gives two U+FFFD.
+                    const low = peekLowSurrogateEscape(buffer, charCode)
+                    let char = String.fromCharCode(charCode)
+                    if (low !== undefined) {
+                        for (let i = 0; i < 6; i++) buffer.next()
+                        char = String.fromCharCode(charCode, low)
+                    }
+                    // UTF-8 encode the character
+                    const encoded = new TextEncoder().encode(char)
+                    bytes.push(...encoded)
+                }
+            }
+            break
+        default:
+            // Unknown escape sequence - consume it
+            buffer.next()
+            break
+    }
+}
+
 export class JsonComment extends JsonEntity<string> {
     /** The comment style: 'line' for //, 'block' for /* * / */
     style: 'line' | 'block' = 'line'
@@ -704,89 +764,16 @@ export class JsonString<T extends string = string> extends JsonEntity<T> {
         }
 
         let bytes: number[] = []
-        while (!this.buffer.atEof() && this.buffer.peek() !== BYTE_MAP.quotes) {
+        while (true) {
+            // peek() is null only at the end of the input. Checking atEof()
+            // first could miss the end when peek() reads the last chunk,
+            // and next() would then throw EofReachedError.
+            const peeked = this.buffer.peek()
+            if (peeked === null || peeked === BYTE_MAP.quotes) break
             const byte = this.buffer.next()
 
             if (byte === BYTE_MAP.backslash) {
-                switch (this.buffer.peek()) {
-                    case BYTE_MAP.quotes:
-                        bytes.push(BYTE_MAP.quotes) // quotes
-                        this.buffer.next() // consume escaped character
-                        break
-                    case BYTE_MAP.backslash:
-                        bytes.push(BYTE_MAP.backslash) // backslash
-                        this.buffer.next() // consume escaped character
-                        break
-                    case BYTE_MAP.b:
-                        bytes.push(BYTE_MAP.backspace) // backspace
-                        this.buffer.next() // consume escaped character
-                        break
-                    case BYTE_MAP.f:
-                        bytes.push(BYTE_MAP.formFeed) // form feed
-                        this.buffer.next() // consume escaped character
-                        break
-                    case BYTE_MAP.n:
-                        bytes.push(BYTE_MAP.lineFeed) // line feed
-                        this.buffer.next() // consume escaped character
-                        break
-                    case BYTE_MAP.r:
-                        bytes.push(BYTE_MAP.carriageReturn) // carriage return
-                        this.buffer.next() // consume escaped character
-                        break
-                    case BYTE_MAP.t:
-                        bytes.push(BYTE_MAP.tab) // tab
-                        this.buffer.next() // consume escaped character
-                        break
-                    case BYTE_MAP.slash:
-                        bytes.push(BYTE_MAP.slash) // solidus
-                        this.buffer.next() // consume escaped character
-                        break
-                    case BYTE_MAP.u:
-                        // Unicode escape sequence \uXXXX
-                        this.buffer.next() // consume 'u'
-                        const hex1 = this.buffer.next()
-                        const hex2 = this.buffer.next()
-                        const hex3 = this.buffer.next()
-                        const hex4 = this.buffer.next()
-
-                        // Convert 4 hex digits to a character code
-                        const hexString = String.fromCharCode(
-                            hex1,
-                            hex2,
-                            hex3,
-                            hex4,
-                        )
-                        const charCode = parseInt(hexString, 16)
-
-                        if (!isNaN(charCode)) {
-                            // For characters that fit in a single byte, push the byte
-                            // For multi-byte UTF-8, we need to encode properly
-                            if (charCode < 0x80) {
-                                bytes.push(charCode)
-                            } else {
-                                // A high surrogate followed by a \u low
-                                // surrogate escape is one character outside
-                                // the BMP (e.g. "\ud83d\ude00"); decoding
-                                // the halves separately gives two U+FFFD.
-                                const low =
-                                    this.peekLowSurrogateEscape(charCode)
-                                let char = String.fromCharCode(charCode)
-                                if (low !== undefined) {
-                                    for (let i = 0; i < 6; i++)
-                                        this.buffer.next()
-                                    char = String.fromCharCode(charCode, low)
-                                }
-                                // UTF-8 encode the character
-                                const encoded = new TextEncoder().encode(char)
-                                bytes.push(...encoded)
-                            }
-                        }
-                        break
-                    default:
-                        // Unknown escape sequence - consume it
-                        this.buffer.next()
-                        break
-                }
+                readEscape(this.buffer, bytes)
             } else {
                 bytes.push(byte)
             }
@@ -810,32 +797,6 @@ export class JsonString<T extends string = string> extends JsonEntity<T> {
         if (bytes.length > 0) {
             yield bytes
         }
-    }
-
-    /**
-     * If `charCode` is a high surrogate and the next six bytes are a `\uXXXX`
-     * escape for a low surrogate, returns that low surrogate without
-     * consuming anything.
-     */
-    private peekLowSurrogateEscape(charCode: number): number | undefined {
-        if (charCode < 0xd800 || charCode > 0xdbff) return undefined
-        if (
-            this.buffer.peek() !== BYTE_MAP.backslash ||
-            this.buffer.peek(1) !== BYTE_MAP.u
-        ) {
-            return undefined
-        }
-
-        let hex = ''
-        for (let i = 2; i < 6; i++) {
-            const byte = this.buffer.peek(i)
-            if (byte === null) return undefined
-            hex += String.fromCharCode(byte)
-        }
-        if (!/^[0-9a-fA-F]{4}$/.test(hex)) return undefined
-
-        const low = parseInt(hex, 16)
-        return low >= 0xdc00 && low <= 0xdfff ? low : undefined
     }
 
     /**
@@ -1071,6 +1032,331 @@ export type JsonValueType<T = any> = T extends string
                     | JsonArray
                     | JsonObject
 
+// ─── Direct value reading ────────────────────────────────────────────────────
+//
+// readValue() and the whole-container parse() methods used to build a
+// JsonValue, a typed entity, generators and comment generators for every
+// value. These functions read the same bytes in the same order, with the
+// same leniencies and errors, but build plain JavaScript values directly.
+// Each mirrors the entity method named in its comment; keep them in step.
+
+function skipWhitespaceIn(buffer: ByteBuffer): void {
+    while (isWhitespace(buffer.peek())) {
+        buffer.next()
+    }
+}
+
+/** Mirrors JsonEntity.consumeClosing(). */
+function consumeClosingIn(buffer: ByteBuffer, close: number): boolean {
+    let offset = 0
+    while (true) {
+        const byte = buffer.peek(offset)
+
+        if (isWhitespace(byte)) {
+            offset++
+            continue
+        }
+
+        if (byte === BYTE_MAP.slash) {
+            const next = buffer.peek(offset + 1)
+            if (next === BYTE_MAP.slash) {
+                // Line comment: runs to the end of the line
+                offset += 2
+                let b = buffer.peek(offset)
+                while (b !== null && b !== BYTE_MAP.lineFeed) {
+                    b = buffer.peek(++offset)
+                }
+                continue
+            }
+            if (next === BYTE_MAP.asterisk) {
+                // Block comment: runs to the closing */
+                offset += 2
+                while (
+                    !(
+                        buffer.peek(offset) === BYTE_MAP.asterisk &&
+                        buffer.peek(offset + 1) === BYTE_MAP.slash
+                    )
+                ) {
+                    if (buffer.peek(offset) === null) return false
+                    offset++
+                }
+                offset += 2
+                continue
+            }
+        }
+
+        if (byte !== close) {
+            return false
+        }
+
+        for (let i = 0; i <= offset; i++) {
+            buffer.next()
+        }
+        return true
+    }
+}
+
+/** Mirrors JsonComment.parse(), discarding the text. */
+function skipComment(buffer: ByteBuffer): void {
+    skipWhitespaceIn(buffer)
+    if (buffer.peek() === BYTE_MAP.colon) buffer.next()
+    skipWhitespaceIn(buffer)
+    if (buffer.peek() !== BYTE_MAP.slash) return
+
+    buffer.next() // consume /
+    const second = buffer.next()
+    if (second === BYTE_MAP.slash) {
+        while (true) {
+            const byte = buffer.peek()
+            if (byte === null) break
+            if (byte === BYTE_MAP.carriageReturn) {
+                buffer.next()
+                if (buffer.peek() === BYTE_MAP.lineFeed) buffer.next()
+                break
+            }
+            if (byte === BYTE_MAP.lineFeed) {
+                buffer.next()
+                break
+            }
+            buffer.next()
+        }
+    } else {
+        while (true) {
+            const byte = buffer.peek()
+            if (byte === null) break
+            if (
+                byte === BYTE_MAP.asterisk &&
+                buffer.peek(1) === BYTE_MAP.slash
+            ) {
+                buffer.next() // *
+                buffer.next() // /
+                break
+            }
+            buffer.next()
+        }
+    }
+}
+
+/** Mirrors JsonEntity.getComments() (the preComments read() skips). */
+function skipComments(buffer: ByteBuffer): void {
+    while (true) {
+        skipWhitespaceIn(buffer)
+        if (buffer.peek() === BYTE_MAP.colon) buffer.next()
+        skipWhitespaceIn(buffer)
+
+        if (buffer.peek() === BYTE_MAP.slash) {
+            const next = buffer.peek(1)
+            if (next === BYTE_MAP.slash || next === BYTE_MAP.asterisk) {
+                skipComment(buffer)
+                if (buffer.canCompact()) buffer.compact()
+                continue
+            }
+        }
+        return
+    }
+}
+
+/** Mirrors JsonString.parse() (after its preComments). */
+function readStringContent(buffer: ByteBuffer): string {
+    if (buffer.peek() === BYTE_MAP.quotes) {
+        buffer.next() // consume quotes
+    }
+
+    const bytes: number[] = []
+    while (true) {
+        const peeked = buffer.peek()
+        if (peeked === null || peeked === BYTE_MAP.quotes) break
+        const byte = buffer.next()
+        if (byte === BYTE_MAP.backslash) {
+            readEscape(buffer, bytes)
+        } else {
+            bytes.push(byte)
+        }
+    }
+
+    if (buffer.peek() !== BYTE_MAP.quotes) {
+        throw new Error('Unterminated string in JSON input.')
+    }
+    buffer.next() // consume quotes
+
+    return byteArrayToString(bytes)
+}
+
+/** Mirrors JsonNumber.parse(). */
+function readNumber(buffer: ByteBuffer): number {
+    const bytes: number[] = []
+    while (isNumeric(buffer.peek())) {
+        bytes.push(buffer.next())
+    }
+    // Number characters are ASCII
+    return Number(String.fromCharCode.apply(null, bytes))
+}
+
+/** Mirrors JsonBoolean.parse(). */
+function readBoolean(buffer: ByteBuffer): boolean {
+    if (buffer.next() === BYTE_MAP.t) {
+        buffer.expect(BYTE_MAP.r)
+        buffer.expect(BYTE_MAP.u)
+        buffer.expect(BYTE_MAP.e)
+        return true
+    }
+    buffer.expect(BYTE_MAP.a)
+    buffer.expect(BYTE_MAP.l)
+    buffer.expect(BYTE_MAP.s)
+    buffer.expect(BYTE_MAP.e)
+    return false
+}
+
+/** Mirrors JsonNull.parse(). */
+function readNull(buffer: ByteBuffer): null {
+    buffer.expect(BYTE_MAP.n)
+    buffer.expect(BYTE_MAP.u)
+    buffer.expect(BYTE_MAP.l)
+    buffer.expect(BYTE_MAP.l)
+    return null
+}
+
+/**
+ * Mirrors JsonValue.readValue() from after its preComments and key: the
+ * separator skipping and type dispatch of JsonValue.parse(), then the
+ * entity's own read() (its preComments and parse()).
+ */
+function readDirectValueBody(buffer: ByteBuffer): unknown {
+    skipWhitespaceIn(buffer)
+    if (buffer.peek() === BYTE_MAP.colon) {
+        buffer.next() // consume :
+        skipWhitespaceIn(buffer)
+    }
+    if (buffer.peek() === BYTE_MAP.comma) {
+        buffer.next() // consume ,
+        skipWhitespaceIn(buffer)
+    }
+
+    const next = buffer.peek()
+    let value: unknown
+
+    if (next === BYTE_MAP.quotes) {
+        skipComments(buffer)
+        value = readStringContent(buffer)
+    } else if (isNumberStart(next)) {
+        skipComments(buffer)
+        value = readNumber(buffer)
+    } else if (next === BYTE_MAP.t || next === BYTE_MAP.f) {
+        skipComments(buffer)
+        value = readBoolean(buffer)
+    } else if (next === BYTE_MAP.n) {
+        skipComments(buffer)
+        value = readNull(buffer)
+    } else if (next === BYTE_MAP.leftBrace) {
+        skipComments(buffer)
+        value = readObjectBody(buffer)
+    } else if (next === BYTE_MAP.leftSquare) {
+        skipComments(buffer)
+        value = readArrayBody(buffer)
+    } else {
+        throw new Error(
+            'Unexpected token while parsing JSON value: ' +
+                String.fromCharCode(next ?? 0) +
+                ` (${next})`,
+        )
+    }
+
+    if (buffer.canCompact()) buffer.compact()
+    return value
+}
+
+/** Mirrors a key-less JsonValue's readValue(): preComments, then the body. */
+function readDirectValue(buffer: ByteBuffer): unknown {
+    skipComments(buffer)
+    return readDirectValueBody(buffer)
+}
+
+/** Mirrors JsonObject.members() as driven by JsonObject.parse(). */
+function readObjectBody(buffer: ByteBuffer): Record<string, unknown> {
+    const obj: Record<string, unknown> = {}
+
+    skipWhitespaceIn(buffer)
+    if (buffer.peek() === BYTE_MAP.leftBrace) {
+        buffer.next() // consume {
+    }
+    skipWhitespaceIn(buffer)
+
+    if (buffer.peek() === BYTE_MAP.rightBrace) {
+        buffer.next() // consume }
+        return obj
+    }
+
+    while (buffer.peek() !== BYTE_MAP.rightBrace) {
+        skipWhitespaceIn(buffer)
+        if (buffer.peek() === BYTE_MAP.comma) {
+            buffer.next() // consume ,
+            skipWhitespaceIn(buffer)
+        }
+
+        // A trailing comma (JSONC) or a comment before the closing brace
+        if (consumeClosingIn(buffer, BYTE_MAP.rightBrace)) {
+            return obj
+        }
+
+        if (buffer.peek() === null) {
+            throw new Error('Unterminated object in JSON input.')
+        }
+
+        // key.read(): its preComments, then the string
+        skipComments(buffer)
+        const key = readStringContent(buffer)
+        if (buffer.canCompact()) buffer.compact()
+
+        // value.readValue(): preComments; the key is already read
+        skipComments(buffer)
+        setOwnProperty(obj, key, readDirectValueBody(buffer))
+
+        skipWhitespaceIn(buffer)
+        if (buffer.peek() === BYTE_MAP.comma) {
+            buffer.next() // consume ,
+            skipWhitespaceIn(buffer)
+        }
+    }
+
+    buffer.expect(BYTE_MAP.rightBrace)
+    return obj
+}
+
+/** Mirrors JsonArray.items() as driven by JsonArray.parse(). */
+function readArrayBody(buffer: ByteBuffer): unknown[] {
+    const values: unknown[] = []
+
+    skipWhitespaceIn(buffer)
+    if (buffer.peek() === BYTE_MAP.leftSquare) {
+        buffer.next() // consume [
+    }
+    skipWhitespaceIn(buffer)
+
+    if (buffer.peek() === BYTE_MAP.rightSquare) {
+        buffer.next() // consume ]
+        return values
+    }
+
+    while (buffer.peek() !== BYTE_MAP.rightSquare) {
+        skipWhitespaceIn(buffer)
+        if (buffer.peek() === BYTE_MAP.comma) {
+            buffer.next() // consume ,
+            skipWhitespaceIn(buffer)
+        }
+
+        // A trailing comma (JSONC) or a comment before the closing bracket
+        if (consumeClosingIn(buffer, BYTE_MAP.rightSquare)) {
+            return values
+        }
+
+        values.push(readDirectValue(buffer))
+        skipWhitespaceIn(buffer)
+    }
+
+    buffer.expect(BYTE_MAP.rightSquare)
+    return values
+}
+
 /**
  * Represents any JSON value (primitive, object, or array).
  * Provides lazy evaluation and type detection for JSON values.
@@ -1161,8 +1447,19 @@ export class JsonValue<T = any, K extends string = string> extends JsonEntity<
      * @returns The actual JavaScript value (string, number, boolean, null, object, or array)
      */
     readValue(): T {
-        const value = this.read()
-        return value.read() as T
+        if (this.value || this.consumed) {
+            const value = this.read()
+            return value.read() as T
+        }
+
+        // Read the whole value directly, without entity objects. Same steps
+        // as read() followed by the entity's read().
+        skipComments(this.buffer)
+        this.key?.consume()
+        const result = readDirectValueBody(this.buffer) as T
+        this.consumed = true
+        this.hasReadValue = true
+        return result
     }
 
     /**
@@ -1171,6 +1468,13 @@ export class JsonValue<T = any, K extends string = string> extends JsonEntity<
      * @returns A promise that resolves to the actual JavaScript value
      */
     async readValueAsync(): Promise<T> {
+        // Fast path: the whole value is already buffered. Skipped when a key
+        // is still unread, as a failed attempt would leave it marked read.
+        if (!this.value && !this.consumed && (!this.key || this.key.consumed)) {
+            const direct = this.tryParse(() => ({ value: this.readValue() }))
+            if (direct !== undefined) return direct.value
+        }
+
         const value = await this.readAsync()
         return (await value.readAsync()) as T
     }
@@ -1407,14 +1711,7 @@ export class JsonObject<T extends object = any> extends JsonEntity<T> {
      * @returns The parsed object
      */
     protected parse(): T {
-        const obj: any = {}
-
-        for (const { key, value } of this.members()) {
-            const keyString = key.read()
-            setOwnProperty(obj, keyString, value.readValue())
-        }
-
-        return obj
+        return readObjectBody(this.buffer) as T
     }
 }
 
@@ -1569,13 +1866,7 @@ export class JsonArray<T = any> extends JsonEntity<T[]> {
      * @returns The parsed array
      */
     protected parse(): T[] {
-        const values: T[] = []
-
-        for (const value of this) {
-            values.push(value.readValue() as T)
-        }
-
-        return values
+        return readArrayBody(this.buffer) as T[]
     }
 }
 
