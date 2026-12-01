@@ -35,6 +35,21 @@ Use [Conventional Commits](https://www.conventionalcommits.org/):
 - `revert:` Revert previous commits
 - `style:` Code style changes (formatting, missing semi colons, etc.)
 
+## Benchmarks
+
+```bash
+cd packages/json-stream-lite
+pnpm bench                       # 1 MB and 10 MB inputs, best of 3
+pnpm bench --sizes 0.5,2         # input sizes in MB
+pnpm bench --filter readValueAsync
+pnpm bench --json before.json    # save results...
+pnpm bench --compare before.json # ...and show time changes against them
+```
+
+Each read path is run with whole-string, single-chunk, 64 KB and 128-byte input. Besides time and MB/s, the table shows how much work the parser did per input byte: `parse×` (bytes consumed, about 1 when nothing is re-parsed), `copy×` (bytes copied by buffer compaction) and the peak buffer size, which should stay near 100 KB for streamed input.
+
+`test/unit/scaling.test.ts` runs the same workloads in `pnpm test` and fails if those ratios or the buffer size grow, so a change that makes parsing quadratic is caught without relying on timing. Workloads are defined in `bench/workloads.ts`.
+
 ## Pull Requests
 
 1. Fork and create a branch
