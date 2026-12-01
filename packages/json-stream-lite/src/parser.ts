@@ -4,6 +4,10 @@ import {
     jsonStreamStringifyAsync,
     jsonStreamStringifyBytes,
     jsonStreamStringifyBytesAsync,
+    jsonLinesStringify,
+    jsonLinesStringifyAsync,
+    jsonLinesStringifyBytes,
+    jsonLinesStringifyBytesAsync,
     JsonStreamStringifyOptions,
 } from './stringify.js'
 import { ByteStream, JsonKeyValuePair, StreamInput } from './types.js'
@@ -1554,6 +1558,258 @@ export class JsonArray<T = any> extends JsonEntity<T[]> {
         }
 
         return values
+    }
+}
+
+/**
+ * Represents a JSON Lines (JSONL / NDJSON) document: a sequence of JSON values
+ * separated by newlines. Provides streaming access to each line's value.
+ *
+ * @typeParam T - The expected type of each line's value
+ */
+export class JsonLines<T = any> extends JsonEntity<T[]> {
+    private valuesRead: number = 0
+
+    /**
+     * When false (default), blank lines are silently ignored and several
+     * values may share a line. When true, the input must follow the JSON Lines
+     * format exactly: one value per line, no blank lines, and nothing after the
+     * final line terminator. Violations throw an Error.
+     */
+    strict: boolean = false;
+
+    /**
+     * Generator that yields one JsonValue per line. Blank lines are skipped
+     * unless `strict` is set.
+     *
+     * @yields Each value entity in the document
+     */
+    *items(): Generator<JsonValue<T>> {
+        while (true) {
+            let newlines = 0
+            while (isWhitespace(this.buffer.peek())) {
+                if (this.buffer.next() === BYTE_MAP.lineFeed) newlines++
+            }
+
+            const atEnd = this.buffer.peek() === null
+
+            if (this.strict) {
+                // Exactly one terminator between values, none before the
+                // first, and at most one after the last.
+                const expected = this.valuesRead === 0 ? 0 : 1
+                if (newlines > expected) {
+                    throw new Error(
+                        `Blank line in JSON Lines input after value ${this.valuesRead}.`,
+                    )
+                }
+                if (!atEnd && newlines < expected) {
+                    throw new Error(
+                        `Multiple values on one line in JSON Lines input after value ${this.valuesRead}.`,
+                    )
+                }
+            }
+
+            if (atEnd) {
+                this.consumed = true
+                return
+            }
+
+            const valueObject = new JsonValue<T>(this.buffer)
+            yield valueObject
+
+            valueObject.consume()
+            this.valuesRead++
+        }
+    }
+
+    /**
+     * Async generator that yields one JsonValue per line from a stream.
+     *
+     * @yields Each value entity in the document
+     */
+    async *itemsAsync(): AsyncGenerator<JsonValue<T>> {
+        while (!this.buffer.atEof()) {
+            const itemGen = this.items()
+
+            while (true) {
+                const current = this.tryParse(() => itemGen.next())
+
+                if (current === undefined) {
+                    break // Need more data
+                }
+                if (current.done) {
+                    return // No more lines
+                }
+                yield current.value
+
+                await current.value.consumeAsync()
+            }
+
+            await this.buffer.readStreamAsync()
+        }
+    }
+
+    /**
+     * Enables use of for...of loops on JsonLines.
+     */
+    [Symbol.iterator]() {
+        return this.items()
+    }
+
+    /**
+     * Enables use of for await...of loops on JsonLines.
+     */
+    [Symbol.asyncIterator]() {
+        return this.itemsAsync()
+    }
+
+    /**
+     * Parses the entire document into an array of values.
+     *
+     * @returns The parsed values, one per line
+     */
+    protected parse(): T[] {
+        const values: T[] = []
+
+        for (const value of this) {
+            values.push(value.readValue() as T)
+        }
+
+        return values
+    }
+
+    /**
+     * Serializes values as JSON Lines (JSONL / NDJSON) using json-stream-lite.
+     * See `jsonLinesStringify` for more details.
+     * @param indent - Ignored: JSON Lines output is never indented
+     * @returns A generator yielding JSON Lines string chunks
+     */
+    static stringify(
+        values: Iterable<unknown>,
+        replacer?: any,
+        indent: number = 0,
+        options?: JsonStreamStringifyOptions,
+    ): Generator<string> {
+        return jsonLinesStringify(values, replacer, options)
+    }
+
+    /**
+     * Serializes values as JSON Lines as Uint8Array byte chunks using json-stream-lite.
+     * See `jsonLinesStringifyBytes` for more details.
+     * @param indent - Ignored: JSON Lines output is never indented
+     * @returns A generator yielding JSON Lines byte chunks
+     */
+    static stringifyBytes(
+        values: Iterable<unknown>,
+        replacer?: any,
+        indent: number = 0,
+        options?: JsonStreamStringifyOptions,
+    ): Generator<Uint8Array> {
+        return jsonLinesStringifyBytes(values, replacer, options)
+    }
+
+    /**
+     * Asynchronously serializes values as JSON Lines using json-stream-lite.
+     * See `jsonLinesStringifyAsync` for more details.
+     * @param indent - Ignored: JSON Lines output is never indented
+     * @returns An async generator yielding JSON Lines string chunks
+     * */
+    static stringifyAsync(
+        values: AsyncIterable<unknown> | Iterable<unknown>,
+        replacer?: any,
+        indent: number = 0,
+        options?: JsonStreamStringifyOptions,
+    ): AsyncGenerator<string> {
+        return jsonLinesStringifyAsync(values, replacer, options)
+    }
+
+    /**
+     * Asynchronously serializes values as JSON Lines as Uint8Array byte chunks using json-stream-lite.
+     * See `jsonLinesStringifyBytesAsync` for more details.
+     * @param indent - Ignored: JSON Lines output is never indented
+     * @returns An async generator yielding JSON Lines byte chunks
+     * */
+    static stringifyBytesAsync(
+        values: AsyncIterable<unknown> | Iterable<unknown>,
+        replacer?: any,
+        indent: number = 0,
+        options?: JsonStreamStringifyOptions,
+    ): AsyncGenerator<Uint8Array> {
+        return jsonLinesStringifyBytesAsync(values, replacer, options)
+    }
+
+    /**
+     * Asynchronously reads the entire document into an array of values.
+     *
+     * Reads line by line: a value that is fully buffered is read
+     * synchronously, one that is not is read incrementally, so a refill
+     * re-parses at most the unfinished value and the buffer stays near
+     * `maxBufferSize`. Retrying the whole document instead would re-run the
+     * strict-mode checks with a stale line count.
+     *
+     * @returns The parsed values, one per line
+     */
+    async readAsync(): Promise<T[]> {
+        if (this.consumed) {
+            throw new Error('JSON entity has already been consumed.')
+        }
+
+        // Unlike JsonArray, leading whitespace is left to items(): skipping
+        // it here would hide a blank first line from strict mode.
+        const values: T[] = []
+        let items = this.items()
+
+        while (true) {
+            // Fast path: read a whole value synchronously if it is buffered
+            const item = this.tryParse(() => {
+                const next = items.next()
+                return next.done ? END : { value: next.value.readValue() }
+            })
+
+            if (item === END) break
+            if (item !== undefined) {
+                values.push(item.value as T)
+                continue
+            }
+
+            // Not buffered yet: restart at this value and read it
+            // incrementally, so only the unfinished part waits for input.
+            items = this.items()
+            const next = await this.nextAsync(items, () => {
+                items = this.items()
+                return items
+            })
+            if (next.done) break
+
+            values.push((await next.value.readValueAsync()) as T)
+        }
+
+        this.consumed = true
+        return values
+    }
+
+    /**
+     * Reads the entire document into an array of values.
+     *
+     * @returns The parsed values, one per line
+     */
+    read(): T[] {
+        if (this.strict && this.valuesRead === 0) {
+            // The base read() skips leading whitespace, which would hide a
+            // blank first line from items().
+            let ahead = 0
+            let byte = this.buffer.peek(ahead)
+            while (isWhitespace(byte)) {
+                if (byte === BYTE_MAP.lineFeed) {
+                    throw new Error(
+                        'Blank line in JSON Lines input after value 0.',
+                    )
+                }
+                byte = this.buffer.peek(++ahead)
+            }
+        }
+
+        return super.read()
     }
 }
 
