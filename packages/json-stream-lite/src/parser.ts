@@ -10,8 +10,13 @@ import {
     jsonLinesStringifyBytesAsync,
     JsonStreamStringifyOptions,
 } from './stringify.js'
-import { ByteStream, JsonKeyValuePair, StreamInput } from './types.js'
-import { byteArrayToString, bytesToString } from './utils.js'
+import {
+    ByteStream,
+    JsonKeyValuePair,
+    JsonPrimitive,
+    StreamInput,
+} from './types.js'
+import { bytesToNumber, byteArrayToString, bytesToString } from './utils.js'
 
 /**
  * Sets an own, enumerable property. Plain assignment would treat a member
@@ -1248,6 +1253,8 @@ export class JsonObject<T extends object = any> extends JsonEntity<T> {
 
         if (this.buffer.peek() === BYTE_MAP.rightBrace) {
             this.buffer.next() // consume }
+            // Mark it read, or a container consuming this value reads past it
+            this.consumed = true
             return []
         }
 
@@ -1433,6 +1440,8 @@ export class JsonArray<T = any> extends JsonEntity<T[]> {
 
         if (this.buffer.peek() === BYTE_MAP.rightSquare) {
             this.buffer.next() // consume ]
+            // Mark it read, or a container consuming this value reads past it
+            this.consumed = true
             return []
         }
 
@@ -1919,27 +1928,127 @@ export class JsonKeyValueParser extends JsonEntity<
     /**
      * Async generator that yields key-value pairs from a stream.
      *
+     * Walks the structure with the containers' async iterators
+     * (`membersAsync()` / `itemsAsync()`), which wait for more input in the
+     * middle of a member without losing their place. Restarting `parse()`
+     * after a refill would resume at the top-level container while the
+     * buffer is inside a nested one.
+     *
      * @yields Key-value pairs as [key, value] tuples
      */
     async *parseAsync(): AsyncGenerator<JsonKeyValuePair> {
-        while (!this.buffer.atEof()) {
-            const parserGen = this.parse()
+        yield* this.pairsAsync(this.container, this.parentKey)
+    }
 
-            let currentPair: IteratorResult<JsonKeyValuePair> | undefined =
-                undefined
+    /**
+     * Yields the key-value pairs of `container`, prefixing keys with
+     * `parentKey`.
+     *
+     * Each member is first read synchronously, if it is fully buffered;
+     * only one that is not is walked asynchronously (recursing into it), so
+     * a refill re-reads at most the unfinished member.
+     */
+    private async *pairsAsync(
+        container: JsonObject | JsonArray | JsonValue,
+        parentKey: string | undefined,
+    ): AsyncGenerator<JsonKeyValuePair> {
+        if (container instanceof JsonObject) {
+            const keyFor = (key: string) =>
+                parentKey ? `${parentKey}.${key}` : key
+            let members = container.members()
 
             while (true) {
-                currentPair = this.tryParse(() => parserGen.next())
-                if (currentPair === undefined) {
-                    break // Need more data
+                // Fast path: the whole member is buffered
+                const member = this.tryParse(() => {
+                    const next = members.next()
+                    if (next.done) return END
+                    const key = keyFor(next.value.key.read())
+                    return this.syncPairs(next.value.value.read(), key)
+                })
+
+                if (member === END) break
+                if (member !== undefined) {
+                    yield* member
+                    continue
                 }
-                if (currentPair.done) {
-                    return // No more pairs
+
+                // Not buffered yet: restart at this member, read it
+                // incrementally
+                const restart = () => (members = container.members())
+                const next = await this.nextAsync(restart(), restart)
+                if (next.done) break
+
+                const key = keyFor(await next.value.key.readAsync())
+                const value = await next.value.value.readAsync()
+                yield* this.valuePairsAsync(value, key)
+            }
+        } else if (container instanceof JsonArray) {
+            const keyFor = (index: number) =>
+                parentKey ? `${parentKey}[${index}]` : `[${index}]`
+            let items = container.items()
+            let index = 0
+
+            while (true) {
+                // Fast path: the whole item is buffered
+                const item = this.tryParse(() => {
+                    const next = items.next()
+                    if (next.done) return END
+                    return this.syncPairs(next.value.read(), keyFor(index))
+                })
+
+                if (item === END) break
+                if (item !== undefined) {
+                    yield* item
+                    index++
+                    continue
                 }
-                yield currentPair.value
+
+                // Not buffered yet: restart at this item, read it
+                // incrementally
+                const restart = () => (items = container.items())
+                const next = await this.nextAsync(restart(), restart)
+                if (next.done) break
+
+                const value = await next.value.readAsync()
+                yield* this.valuePairsAsync(value, keyFor(index))
+                index++
+            }
+        } else {
+            const value = await container.readAsync()
+
+            if (
+                !(value instanceof JsonArray) &&
+                !(value instanceof JsonObject)
+            ) {
+                throw new Error(
+                    `JsonValue does not contain a composite type. ${value.entityType} found.`,
+                )
             }
 
-            await this.buffer.readStreamAsync()
+            yield* this.pairsAsync(value, parentKey)
+        }
+    }
+
+    /** All pairs of an already-detected value, read synchronously. */
+    private syncPairs(
+        value: JsonValueType<unknown>,
+        key: string,
+    ): JsonKeyValuePair[] {
+        if (value instanceof JsonArray || value instanceof JsonObject) {
+            return [...new JsonKeyValueParser(this.buffer, value, key).parse()]
+        }
+        return [[key, value.read() as JsonPrimitive]]
+    }
+
+    /** Yields one pair for a primitive, or the pairs of a nested container. */
+    private async *valuePairsAsync(
+        value: JsonValueType<unknown>,
+        key: string,
+    ): AsyncGenerator<JsonKeyValuePair> {
+        if (value instanceof JsonArray || value instanceof JsonObject) {
+            yield* this.pairsAsync(value, key)
+        } else {
+            yield [key, (await value.readAsync()) as JsonPrimitive]
         }
     }
 
