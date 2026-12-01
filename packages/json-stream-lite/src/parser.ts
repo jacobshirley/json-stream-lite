@@ -11,7 +11,7 @@ import {
     JsonStreamStringifyOptions,
 } from './stringify.js'
 import { ByteStream, JsonKeyValuePair, StreamInput } from './types.js'
-import { bytesToNumber, bytesToString } from './utils.js'
+import { byteArrayToString, bytesToString } from './utils.js'
 
 /**
  * Sets an own, enumerable property. Plain assignment would treat a member
@@ -647,7 +647,7 @@ export class JsonComment extends JsonEntity<string> {
             }
         }
 
-        const commentString = bytesToString(new Uint8Array(bytes)).trim()
+        const commentString = byteArrayToString(bytes).trim()
 
         return commentString
     }
@@ -670,9 +670,8 @@ export class JsonString<T extends string = string> extends JsonEntity<T> {
      * @returns The parsed string value
      */
     protected parse(): T {
-        const bytes = this.streamBytes(Number.MAX_SAFE_INTEGER)
-        const chunk = bytes.next().value
-        return bytesToString(chunk) as T
+        const chunks = this.streamByteArrays(Number.MAX_SAFE_INTEGER)
+        return byteArrayToString(chunks.next().value ?? []) as T
     }
 
     /**
@@ -683,13 +682,23 @@ export class JsonString<T extends string = string> extends JsonEntity<T> {
      * @yields Uint8Array chunks containing the unescaped string bytes
      */
     *streamBytes(chunkSize: number = 1024): Generator<Uint8Array> {
+        for (const bytes of this.streamByteArrays(chunkSize)) {
+            yield new Uint8Array(bytes)
+        }
+    }
+
+    /**
+     * Like {@link streamBytes}, yielding the unescaped bytes as plain arrays
+     * so callers that decode them need not copy them into a Uint8Array.
+     */
+    private *streamByteArrays(chunkSize: number): Generator<number[]> {
         // streamBytesAsync restarts this generator mid-string once a chunk has
         // been yielded; from then on a quote is the closing one.
         if (!this.midString && this.buffer.peek() === BYTE_MAP.quotes) {
             this.buffer.next() // consume quotes
         }
 
-        const bytes: number[] = []
+        let bytes: number[] = []
         while (!this.buffer.atEof() && this.buffer.peek() !== BYTE_MAP.quotes) {
             const byte = this.buffer.next()
 
@@ -778,8 +787,8 @@ export class JsonString<T extends string = string> extends JsonEntity<T> {
             }
 
             if (bytes.length >= chunkSize) {
-                const result = new Uint8Array(bytes)
-                bytes.length = 0
+                const result = bytes
+                bytes = []
                 yield result
             }
         }
@@ -794,8 +803,7 @@ export class JsonString<T extends string = string> extends JsonEntity<T> {
         this.consumed = true
 
         if (bytes.length > 0) {
-            const result = new Uint8Array(bytes)
-            yield result
+            yield bytes
         }
     }
 
@@ -975,7 +983,8 @@ export class JsonNumber<T extends number = number> extends JsonEntity<T> {
             numberBytes.push(this.buffer.next())
         }
 
-        const result = bytesToNumber(new Uint8Array(numberBytes))
+        // Number characters are ASCII
+        const result = Number(String.fromCharCode.apply(null, numberBytes))
         return result as T
     }
 }
