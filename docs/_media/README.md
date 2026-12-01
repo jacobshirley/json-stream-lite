@@ -209,9 +209,62 @@ for (const chunk of jsonStreamStringify(data, null, 0, {
 }
 ```
 
+## RFC 8259 Conformance Notes
+
+json-stream-lite reads and writes JSON as defined by [RFC 8259](https://www.rfc-editor.org/rfc/rfc8259). Like `JSON.parse`, it accepts any value at the top level (not only objects and arrays) and treats only space, tab, line feed and carriage return as whitespace. To stream without validating every byte, the parser is lenient in some places. The writer follows `JSON.stringify` with a few differences.
+
+### Parser leniencies
+
+- **Comments and trailing commas**: JSONC comments (`//` and `/* */`) are accepted around values and before a closing bracket, and so is a trailing comma after the last item or member (`[1, 2,]`). The same parser reads JSON and JSONC, including the stringifier's `jsonc: true` output.
+- **Byte order mark**: a UTF-8 BOM at the very start of the input is ignored, as RFC 8259 section 8.1 allows.
+- **Separators**: commas and colons are not validated. Missing, leading or repeated commas (`[1 2]`, `[,1]`, `[1,,2]`) and a missing colon (`{"a" 1}`) are accepted.
+- **Trailing content**: only the first value is read. Anything after it is not checked (`{} x` reads `{}`, and `truex` reads `true`).
+- **Numbers**: the number grammar is not enforced. Leading zeros (`01`) and a trailing decimal point (`1.`) are accepted, and malformed numbers such as `-` or `1e` read as `NaN`. Numbers are JavaScript numbers, so integers beyond 2^53 lose precision and exponents that overflow become `Infinity`, as with `JSON.parse`.
+- **Strings**: unescaped control characters (such as a raw tab or newline) are accepted. Unknown escapes (`\x`) are dropped, and a `\u` escape is not checked for valid hex digits. Invalid UTF-8 and lone surrogate escapes (`\ud800`) are replaced with U+FFFD.
+- **Duplicate keys**: the last member with a given name wins, as with `JSON.parse`. RFC 8259 leaves the behaviour undefined.
+- **Nesting**: parsing is recursive. Thousands of levels of nesting work, but extremely deep input (around 10,000 levels) throws a `RangeError`, as `JSON.parse` does.
+
+### Writer defaults
+
+- **Escaping**: `"`, `\\` and control characters are escaped (using `\n`, `\t` and so on where available, otherwise `\u00XX`). `/` and non-ASCII characters, including U+2028 and U+2029, are written as-is.
+- **Lone surrogates**: unpaired surrogates in strings are written as-is, and `jsonStreamStringifyBytes` encodes them as U+FFFD. `JSON.stringify` escapes them (`\ud800`) instead.
+- **Values with no JSON representation**: as with `JSON.stringify`, `NaN` and `±Infinity` are written as `null`. `undefined`, functions and symbols are left out of objects and written as `null` in arrays, and at the top level produce no output. A BigInt throws a `TypeError` unless `toJSON` or the replacer converts it.
+- **Replacer**: as with `JSON.stringify`, a function is called with each key and value (with the containing object as `this`) after `toJSON`, and an array lists the object properties to write.
+- **`toJSON` and `toString`**: a `toJSON()` method is used when present. Otherwise an object with its own `toString()` (anything but the default `Object` and `Array` ones) is written as that string, for example class instances and boxed numbers (`new Number(5)` gives `"5"`). `JSON.stringify` would write their properties or the number.
+- **Indentation**: `indent` is a number of spaces. Strings such as `'\t'` are not supported.
+- **JSONC**: `jsonc: true` adds a trailing comma after the last item of every object and array, which is not valid JSON, and `comments` writes comments when indenting.
+- **Circular references**: these are not detected and overflow the stack (`RangeError`). `JSON.stringify` throws a `TypeError`.
+
 ## API Reference
 
 See [docs](https://jacobshirley.github.io/json-stream-lite/v1).
+
+### JSON Lines (JSONL / NDJSON)
+
+```typescript
+import { JsonLines } from 'json-stream-lite'
+
+// Parse lazily, one value per line (blank lines are skipped)
+for (const line of new JsonLines('{"a":1}\n{"a":2}\n')) {
+    console.log(line.readValue())
+}
+
+// Async streaming from any byte/string stream
+const response = await fetch('https://api.example.com/data.jsonl')
+for await (const line of new JsonLines(response.body!)) {
+    console.log(await line.readValueAsync())
+}
+
+// Stringify: one compact value per line, newline-terminated
+// (values with no JSON representation, e.g. undefined, are written as null)
+for (const chunk of JsonLines.stringify([{ a: 1 }, { a: 2 }])) {
+    process.stdout.write(chunk)
+}
+```
+
+By default the parser is lenient: blank lines are ignored and several values may share a line. Set `lines.strict = true` on a `JsonLines` instance to reject both, as the [JSON Lines](https://jsonlines.org/) format requires.
+
+Also available: `JsonLines.stringifyBytes`, `JsonLines.stringifyAsync` (accepts sync or async iterables) and `JsonLines.stringifyBytesAsync`, plus the equivalent standalone functions `jsonLinesStringify`, `jsonLinesStringifyBytes`, `jsonLinesStringifyAsync` and `jsonLinesStringifyBytesAsync`.
 
 ## Advanced Usage
 
