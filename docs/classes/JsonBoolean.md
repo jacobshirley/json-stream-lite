@@ -360,6 +360,37 @@ Asynchronously consumes the entity by reading it if not already consumed.
 
 ---
 
+### consumeClosing()
+
+> `protected` **consumeClosing**(`close`): `boolean`
+
+If only whitespace and comments stand between the current position and
+`close` (a closing bracket), consumes up to and including `close`.
+Otherwise consumes nothing, so comments before a value stay available
+through its `preComments`.
+
+This lets a collection end after a trailing comma (JSONC) or a comment.
+
+#### Parameters
+
+##### close
+
+`number`
+
+The closing bracket byte
+
+#### Returns
+
+`boolean`
+
+True if the closing bracket was consumed
+
+#### Inherited from
+
+[`JsonEntity`](JsonEntity.md).[`consumeClosing`](JsonEntity.md#consumeclosing)
+
+---
+
 ### feed()
 
 > **feed**(...`input`): `void`
@@ -381,6 +412,46 @@ One or more strings, numbers, arrays of numbers, or Uint8Arrays to add to the bu
 #### Inherited from
 
 [`JsonEntity`](JsonEntity.md).[`feed`](JsonEntity.md#feed)
+
+---
+
+### nextAsync()
+
+> `protected` **nextAsync**\<`I`\>(`generator`, `restart`): `Promise`\<`IteratorResult`\<`I`, `any`\>\>
+
+Advances a restartable item generator (such as `items()` or
+`members()`), reading more input until the next item has started.
+
+#### Type Parameters
+
+##### I
+
+`I`
+
+#### Parameters
+
+##### generator
+
+`Generator`\<`I`\>
+
+The generator to advance
+
+##### restart
+
+() => `Generator`\<`I`\>
+
+Creates a fresh generator after a failed attempt; the
+buffer has been rewound to the same item boundary
+
+#### Returns
+
+`Promise`\<`IteratorResult`\<`I`, `any`\>\>
+
+The generator's next result
+
+#### Inherited from
+
+[`JsonEntity`](JsonEntity.md).[`nextAsync`](JsonEntity.md#nextasync)
 
 ---
 

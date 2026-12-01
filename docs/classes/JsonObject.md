@@ -387,6 +387,37 @@ Asynchronously consumes the entity by reading it if not already consumed.
 
 ---
 
+### consumeClosing()
+
+> `protected` **consumeClosing**(`close`): `boolean`
+
+If only whitespace and comments stand between the current position and
+`close` (a closing bracket), consumes up to and including `close`.
+Otherwise consumes nothing, so comments before a value stay available
+through its `preComments`.
+
+This lets a collection end after a trailing comma (JSONC) or a comment.
+
+#### Parameters
+
+##### close
+
+`number`
+
+The closing bracket byte
+
+#### Returns
+
+`boolean`
+
+True if the closing bracket was consumed
+
+#### Inherited from
+
+[`JsonEntity`](JsonEntity.md).[`consumeClosing`](JsonEntity.md#consumeclosing)
+
+---
+
 ### feed()
 
 > **feed**(...`input`): `void`
@@ -445,6 +476,46 @@ Object containing the key and value entities for each member
 
 ---
 
+### nextAsync()
+
+> `protected` **nextAsync**\<`I`\>(`generator`, `restart`): `Promise`\<`IteratorResult`\<`I`, `any`\>\>
+
+Advances a restartable item generator (such as `items()` or
+`members()`), reading more input until the next item has started.
+
+#### Type Parameters
+
+##### I
+
+`I`
+
+#### Parameters
+
+##### generator
+
+`Generator`\<`I`\>
+
+The generator to advance
+
+##### restart
+
+() => `Generator`\<`I`\>
+
+Creates a fresh generator after a failed attempt; the
+buffer has been rewound to the same item boundary
+
+#### Returns
+
+`Promise`\<`IteratorResult`\<`I`, `any`\>\>
+
+The generator's next result
+
+#### Inherited from
+
+[`JsonEntity`](JsonEntity.md).[`nextAsync`](JsonEntity.md#nextasync)
+
+---
+
 ### parse()
 
 > `protected` **parse**(): `T`
@@ -489,19 +560,19 @@ Error if the entity has already been consumed
 
 > **readAsync**(): `Promise`\<`T`\>
 
-Asynchronously reads and parses the entity from a stream.
+Asynchronously reads the whole object from a stream.
+
+Reads member by member through [membersAsync](#membersasync), so when more
+input is needed only the current member is parsed again, not the
+whole object.
 
 #### Returns
 
 `Promise`\<`T`\>
 
-A promise that resolves to the parsed value
+A promise that resolves to the parsed object
 
-#### Throws
-
-Error if the entity has already been consumed
-
-#### Inherited from
+#### Overrides
 
 [`JsonEntity`](JsonEntity.md).[`readAsync`](JsonEntity.md#readasync)
 
