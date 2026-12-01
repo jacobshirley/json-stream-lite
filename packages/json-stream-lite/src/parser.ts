@@ -1739,6 +1739,56 @@ export class JsonLines<T = any> extends JsonEntity<T[]> {
     }
 
     /**
+     * Asynchronously reads the entire document into an array of values.
+     *
+     * Reads line by line: a value that is fully buffered is read
+     * synchronously, one that is not is read incrementally, so a refill
+     * re-parses at most the unfinished value and the buffer stays near
+     * `maxBufferSize`. Retrying the whole document instead would re-run the
+     * strict-mode checks with a stale line count.
+     *
+     * @returns The parsed values, one per line
+     */
+    async readAsync(): Promise<T[]> {
+        if (this.consumed) {
+            throw new Error('JSON entity has already been consumed.')
+        }
+
+        // Unlike JsonArray, leading whitespace is left to items(): skipping
+        // it here would hide a blank first line from strict mode.
+        const values: T[] = []
+        let items = this.items()
+
+        while (true) {
+            // Fast path: read a whole value synchronously if it is buffered
+            const item = this.tryParse(() => {
+                const next = items.next()
+                return next.done ? END : { value: next.value.readValue() }
+            })
+
+            if (item === END) break
+            if (item !== undefined) {
+                values.push(item.value as T)
+                continue
+            }
+
+            // Not buffered yet: restart at this value and read it
+            // incrementally, so only the unfinished part waits for input.
+            items = this.items()
+            const next = await this.nextAsync(items, () => {
+                items = this.items()
+                return items
+            })
+            if (next.done) break
+
+            values.push((await next.value.readValueAsync()) as T)
+        }
+
+        this.consumed = true
+        return values
+    }
+
+    /**
      * Reads the entire document into an array of values.
      *
      * @returns The parsed values, one per line

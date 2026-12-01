@@ -5,6 +5,8 @@ import {
     jsonLinesStringifyAsync,
     jsonLinesStringifyBytes,
 } from '../../src/index.js'
+import { ByteBuffer } from '../../src/byte-buffer.js'
+import { afterEach, vi } from 'vitest'
 
 const doc = '{"a":1}\n[1,2]\n"hi"\n\n42\ntrue\nnull\n'
 const expected = [{ a: 1 }, [1, 2], 'hi', 42, true, null]
@@ -140,5 +142,88 @@ describe('JsonLines', () => {
 
     it('round-trips', () => {
         expect(new JsonLines(text).read()).toEqual(expected)
+    })
+
+    describe('readAsync on large or slowly arriving input', () => {
+        afterEach(() => {
+            vi.restoreAllMocks()
+        })
+
+        async function* byteChunks(text: string, size: number) {
+            const bytes = new TextEncoder().encode(text)
+            for (let i = 0; i < bytes.length; i += size) {
+                yield bytes.slice(i, i + size)
+            }
+        }
+
+        /** A tiny buffer, so more input is needed at almost every position */
+        function smallBuffer(text: string, size: number): ByteBuffer {
+            const buffer = new ByteBuffer(byteChunks(text, size))
+            buffer.maxBufferSize = 16
+            return buffer
+        }
+
+        const strictText = '{"a":1}\n[1,2]\n"hi"\n42\ntrue\nnull\n'
+        const largeText =
+            Array.from(
+                { length: 3000 },
+                (_, i) => `{"id":${i},"v":"${'x'.repeat(80)}"}`,
+            ).join('\n') + '\n'
+
+        // readAsync() used to retry the whole document after each refill,
+        // re-running the strict checks with a stale line count
+        it('reads a large file in strict mode', async () => {
+            for (const size of [64 * 1024, 16 * 1024]) {
+                const lines = new JsonLines(byteChunks(largeText, size))
+                lines.strict = true
+                const values = await lines.readAsync()
+                expect(values).toHaveLength(3000)
+                expect(values[2999]).toEqual({ id: 2999, v: 'x'.repeat(80) })
+            }
+        })
+
+        it('matches the sync parser in any chunking', async () => {
+            for (const size of [1, 3, 7]) {
+                expect(
+                    await new JsonLines(smallBuffer(doc, size)).readAsync(),
+                ).toEqual(expected)
+
+                const strict = new JsonLines(smallBuffer(strictText, size))
+                strict.strict = true
+                expect(await strict.readAsync()).toEqual(expected)
+            }
+        })
+
+        it('still enforces strict mode when retrying', async () => {
+            for (const [input, error] of [
+                ['1\n\n2\n', /Blank line/],
+                ['\n1\n', /Blank line/],
+                ['1 2\n', /Multiple values/],
+            ] as const) {
+                const lines = new JsonLines(smallBuffer(input, 1))
+                lines.strict = true
+                await expect(lines.readAsync()).rejects.toThrow(error)
+            }
+        })
+
+        it('keeps the buffer small for a large file', async () => {
+            let peak = 0
+            const refill = ByteBuffer.prototype.readStreamAsync
+            vi.spyOn(
+                ByteBuffer.prototype,
+                'readStreamAsync',
+            ).mockImplementation(async function (this: ByteBuffer) {
+                await refill.call(this)
+                peak = Math.max(peak, this.length)
+            })
+            const lines = largeText.split(/(?<=\n)/)
+            async function* perLine() {
+                yield* lines
+            }
+            expect(await new JsonLines(perLine()).readAsync()).toHaveLength(
+                3000,
+            )
+            expect(peak).toBeLessThan(150 * 1024)
+        })
     })
 })
