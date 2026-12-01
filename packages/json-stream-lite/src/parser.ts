@@ -14,6 +14,32 @@ import { ByteStream, JsonKeyValuePair, StreamInput } from './types.js'
 import { bytesToNumber, bytesToString } from './utils.js'
 
 /**
+ * Sets an own, enumerable property. Plain assignment would treat a member
+ * named `__proto__` as the prototype setter instead of creating a property.
+ */
+function setOwnProperty(obj: object, key: string, value: unknown): void {
+    if (key === '__proto__') {
+        Object.defineProperty(obj, key, {
+            value,
+            writable: true,
+            enumerable: true,
+            configurable: true,
+        })
+    } else {
+        ;(obj as Record<string, unknown>)[key] = value
+    }
+}
+
+/**
+ * Chunk size used when JsonString.readAsync() streams a string. When more
+ * input is needed, at most this much of the string is parsed again.
+ */
+const ASYNC_READ_CHUNK_SIZE = 16 * 1024
+
+/** Marks the end of a container's items in the async read loops below. */
+const END = Symbol('end')
+
+/**
  * Map of character names to their byte values for JSON parsing.
  * Contains commonly used characters in JSON syntax.
  */
@@ -319,6 +345,66 @@ export abstract class JsonEntity<T> {
     }
 
     /**
+     * If only whitespace and comments stand between the current position and
+     * `close` (a closing bracket), consumes up to and including `close`.
+     * Otherwise consumes nothing, so comments before a value stay available
+     * through its `preComments`.
+     *
+     * This lets a collection end after a trailing comma (JSONC) or a comment.
+     *
+     * @param close - The closing bracket byte
+     * @returns True if the closing bracket was consumed
+     */
+    protected consumeClosing(close: number): boolean {
+        let offset = 0
+        while (true) {
+            const byte = this.buffer.peek(offset)
+
+            if (isWhitespace(byte)) {
+                offset++
+                continue
+            }
+
+            if (byte === BYTE_MAP.slash) {
+                const next = this.buffer.peek(offset + 1)
+                if (next === BYTE_MAP.slash) {
+                    // Line comment: runs to the end of the line
+                    offset += 2
+                    let b = this.buffer.peek(offset)
+                    while (b !== null && b !== BYTE_MAP.lineFeed) {
+                        b = this.buffer.peek(++offset)
+                    }
+                    continue
+                }
+                if (next === BYTE_MAP.asterisk) {
+                    // Block comment: runs to the closing */
+                    offset += 2
+                    while (
+                        !(
+                            this.buffer.peek(offset) === BYTE_MAP.asterisk &&
+                            this.buffer.peek(offset + 1) === BYTE_MAP.slash
+                        )
+                    ) {
+                        if (this.buffer.peek(offset) === null) return false
+                        offset++
+                    }
+                    offset += 2
+                    continue
+                }
+            }
+
+            if (byte !== close) {
+                return false
+            }
+
+            for (let i = 0; i <= offset; i++) {
+                this.buffer.next()
+            }
+            return true
+        }
+    }
+
+    /**
      * Reads and parses the entity, consuming it in the process.
      *
      * @returns The parsed value
@@ -377,6 +463,33 @@ export abstract class JsonEntity<T> {
     async consumeAsync(): Promise<void> {
         if (!this.consumed) {
             await this.readAsync()
+        }
+    }
+
+    /**
+     * Advances a restartable item generator (such as `items()` or
+     * `members()`), reading more input until the next item has started.
+     *
+     * @param generator - The generator to advance
+     * @param restart - Creates a fresh generator after a failed attempt; the
+     * buffer has been rewound to the same item boundary
+     * @returns The generator's next result
+     */
+    protected async nextAsync<I>(
+        generator: Generator<I>,
+        restart: () => Generator<I>,
+    ): Promise<IteratorResult<I>> {
+        while (true) {
+            const next = this.tryParse(() => generator.next())
+            if (next !== undefined) {
+                return next
+            }
+            if (this.buffer.atEof()) {
+                // Let the synchronous parser raise the usual error
+                return restart().next()
+            }
+            await this.buffer.readStreamAsync()
+            generator = restart()
         }
     }
 
@@ -549,6 +662,8 @@ export class JsonComment extends JsonEntity<string> {
 }
 
 export class JsonString<T extends string = string> extends JsonEntity<T> {
+    private midString: boolean = false
+
     /**
      * Parses a JSON string from the buffer.
      *
@@ -568,7 +683,9 @@ export class JsonString<T extends string = string> extends JsonEntity<T> {
      * @yields Uint8Array chunks containing the unescaped string bytes
      */
     *streamBytes(chunkSize: number = 1024): Generator<Uint8Array> {
-        if (this.buffer.peek() === BYTE_MAP.quotes) {
+        // streamBytesAsync restarts this generator mid-string once a chunk has
+        // been yielded; from then on a quote is the closing one.
+        if (!this.midString && this.buffer.peek() === BYTE_MAP.quotes) {
             this.buffer.next() // consume quotes
         }
 
@@ -606,6 +723,10 @@ export class JsonString<T extends string = string> extends JsonEntity<T> {
                         bytes.push(BYTE_MAP.tab) // tab
                         this.buffer.next() // consume escaped character
                         break
+                    case BYTE_MAP.slash:
+                        bytes.push(BYTE_MAP.slash) // solidus
+                        this.buffer.next() // consume escaped character
+                        break
                     case BYTE_MAP.u:
                         // Unicode escape sequence \uXXXX
                         this.buffer.next() // consume 'u'
@@ -629,8 +750,19 @@ export class JsonString<T extends string = string> extends JsonEntity<T> {
                             if (charCode < 0x80) {
                                 bytes.push(charCode)
                             } else {
+                                // A high surrogate followed by a \u low
+                                // surrogate escape is one character outside
+                                // the BMP (e.g. "\ud83d\ude00"); decoding
+                                // the halves separately gives two U+FFFD.
+                                const low =
+                                    this.peekLowSurrogateEscape(charCode)
+                                let char = String.fromCharCode(charCode)
+                                if (low !== undefined) {
+                                    for (let i = 0; i < 6; i++)
+                                        this.buffer.next()
+                                    char = String.fromCharCode(charCode, low)
+                                }
                                 // UTF-8 encode the character
-                                const char = String.fromCharCode(charCode)
                                 const encoded = new TextEncoder().encode(char)
                                 bytes.push(...encoded)
                             }
@@ -652,14 +784,45 @@ export class JsonString<T extends string = string> extends JsonEntity<T> {
             }
         }
 
-        if (this.buffer.peek() === BYTE_MAP.quotes) {
-            this.buffer.next() // consume quotes
+        if (this.buffer.peek() !== BYTE_MAP.quotes) {
+            throw new Error('Unterminated string in JSON input.')
         }
+        this.buffer.next() // consume quotes
+
+        // The whole string (including the closing quote) has been read, so
+        // containers must not try to consume it a second time.
+        this.consumed = true
 
         if (bytes.length > 0) {
             const result = new Uint8Array(bytes)
             yield result
         }
+    }
+
+    /**
+     * If `charCode` is a high surrogate and the next six bytes are a `\uXXXX`
+     * escape for a low surrogate, returns that low surrogate without
+     * consuming anything.
+     */
+    private peekLowSurrogateEscape(charCode: number): number | undefined {
+        if (charCode < 0xd800 || charCode > 0xdbff) return undefined
+        if (
+            this.buffer.peek() !== BYTE_MAP.backslash ||
+            this.buffer.peek(1) !== BYTE_MAP.u
+        ) {
+            return undefined
+        }
+
+        let hex = ''
+        for (let i = 2; i < 6; i++) {
+            const byte = this.buffer.peek(i)
+            if (byte === null) return undefined
+            hex += String.fromCharCode(byte)
+        }
+        if (!/^[0-9a-fA-F]{4}$/.test(hex)) return undefined
+
+        const low = parseInt(hex, 16)
+        return low >= 0xdc00 && low <= 0xdfff ? low : undefined
     }
 
     /**
@@ -688,9 +851,57 @@ export class JsonString<T extends string = string> extends JsonEntity<T> {
                     return
                 }
 
+                this.midString = true
                 yield next.value
             }
         }
+    }
+
+    /**
+     * Asynchronously reads the string from a stream.
+     *
+     * Reads through {@link streamBytesAsync}, which resumes mid-string when
+     * more input is needed, so a long string split across many chunks is
+     * not re-parsed from its opening quote on every refill.
+     *
+     * @returns A promise that resolves to the parsed string value
+     */
+    async readAsync(): Promise<T> {
+        if (this.consumed) {
+            throw new Error('JSON entity has already been consumed.')
+        }
+
+        // Fast path: the whole string is already buffered
+        const whole = this.tryParse(() => this.read())
+        if (whole !== undefined) {
+            return whole
+        }
+
+        for await (const _ of this.preCommentsAsync) {
+        }
+
+        const chunks: Uint8Array[] = []
+        let length = 0
+        for await (const chunk of this.streamBytesAsync(
+            ASYNC_READ_CHUNK_SIZE,
+        )) {
+            chunks.push(chunk)
+            length += chunk.length
+        }
+
+        if (!this.consumed) {
+            // The input ended before the string started: let the synchronous
+            // parser raise the usual error.
+            return this.read()
+        }
+
+        const bytes = new Uint8Array(length)
+        let offset = 0
+        for (const chunk of chunks) {
+            bytes.set(chunk, offset)
+            offset += chunk.length
+        }
+        return bytesToString(bytes) as T
     }
 
     /**
@@ -700,9 +911,15 @@ export class JsonString<T extends string = string> extends JsonEntity<T> {
      * @yields Chunks of the string content
      */
     *stream(chunkSize: number = 1024): Generator<string> {
+        // A streaming decoder buffers incomplete multi-byte sequences between
+        // chunks, so characters split across chunk boundaries decode correctly.
+        const decoder = new TextDecoder()
         for (const chunk of this.streamBytes(chunkSize)) {
-            yield bytesToString(chunk)
+            const text = decoder.decode(chunk, { stream: true })
+            if (text) yield text
         }
+        const rest = decoder.decode()
+        if (rest) yield rest
     }
 
     /**
@@ -711,9 +928,13 @@ export class JsonString<T extends string = string> extends JsonEntity<T> {
      * @yields Chunks of the string content
      */
     async *streamAsync(chunkSize: number = 1024): AsyncGenerator<string> {
+        const decoder = new TextDecoder()
         for await (const chunk of this.streamBytesAsync(chunkSize)) {
-            yield bytesToString(chunk)
+            const text = decoder.decode(chunk, { stream: true })
+            if (text) yield text
         }
+        const rest = decoder.decode()
+        if (rest) yield rest
     }
 
     /**
@@ -1029,6 +1250,16 @@ export class JsonObject<T extends object = any> extends JsonEntity<T> {
                 this.skipWhitespace()
             }
 
+            // A trailing comma (JSONC) or a comment before the closing brace
+            if (this.consumeClosing(BYTE_MAP.rightBrace)) {
+                this.consumed = true
+                return
+            }
+
+            if (this.buffer.peek() === null) {
+                throw new Error('Unterminated object in JSON input.')
+            }
+
             const key = new JsonString<any>(this.buffer)
             const value = new JsonValue<any>(this.buffer, key)
 
@@ -1081,6 +1312,64 @@ export class JsonObject<T extends object = any> extends JsonEntity<T> {
     }
 
     /**
+     * Asynchronously reads the whole object from a stream.
+     *
+     * Reads member by member through {@link membersAsync}, so when more
+     * input is needed only the current member is parsed again, not the
+     * whole object.
+     *
+     * @returns A promise that resolves to the parsed object
+     */
+    async readAsync(): Promise<T> {
+        if (this.consumed) {
+            throw new Error('JSON entity has already been consumed.')
+        }
+
+        for await (const _ of this.preCommentsAsync) {
+        }
+
+        const obj: any = {}
+        let members = this.members()
+
+        while (true) {
+            // Fast path: read a whole member synchronously if it is buffered
+            const member = this.tryParse(() => {
+                const next = members.next()
+                if (next.done) return END
+                return {
+                    key: next.value.key.read(),
+                    value: next.value.value.readValue(),
+                }
+            })
+
+            if (member === END) break
+            if (member !== undefined) {
+                setOwnProperty(obj, member.key, member.value)
+                continue
+            }
+
+            // Not buffered yet: restart at this member and read it
+            // incrementally, so only the unfinished part waits for input.
+            members = this.members()
+            const next = await this.nextAsync(members, () => {
+                members = this.members()
+                return members
+            })
+            if (next.done) break
+
+            const keyString = await next.value.key.readAsync()
+            setOwnProperty(
+                obj,
+                keyString,
+                await next.value.value.readValueAsync(),
+            )
+        }
+
+        this.consumed = true
+        return obj
+    }
+
+    /**
      * Returns an iterator for object members.
      * Enables use of for...of loops on JsonObject.
      */
@@ -1106,7 +1395,7 @@ export class JsonObject<T extends object = any> extends JsonEntity<T> {
 
         for (const { key, value } of this.members()) {
             const keyString = key.read()
-            obj[keyString] = value.readValue()
+            setOwnProperty(obj, keyString, value.readValue())
         }
 
         return obj
@@ -1143,6 +1432,12 @@ export class JsonArray<T = any> extends JsonEntity<T[]> {
             if (this.buffer.peek() === BYTE_MAP.comma) {
                 this.buffer.next() // consume ,
                 this.skipWhitespace()
+            }
+
+            // A trailing comma (JSONC) or a comment before the closing bracket
+            if (this.consumeClosing(BYTE_MAP.rightSquare)) {
+                this.consumed = true
+                return
             }
 
             const valueObject = new JsonValue<T>(this.buffer)
@@ -1184,6 +1479,54 @@ export class JsonArray<T = any> extends JsonEntity<T[]> {
 
             await this.buffer.readStreamAsync()
         }
+    }
+
+    /**
+     * Asynchronously reads the whole array from a stream.
+     *
+     * Reads item by item through {@link itemsAsync}, so when more input is
+     * needed only the current item is parsed again, not the whole array.
+     *
+     * @returns A promise that resolves to the parsed array
+     */
+    async readAsync(): Promise<T[]> {
+        if (this.consumed) {
+            throw new Error('JSON entity has already been consumed.')
+        }
+
+        for await (const _ of this.preCommentsAsync) {
+        }
+
+        const values: T[] = []
+        let items = this.items()
+
+        while (true) {
+            // Fast path: read a whole item synchronously if it is buffered
+            const item = this.tryParse(() => {
+                const next = items.next()
+                return next.done ? END : { value: next.value.readValue() }
+            })
+
+            if (item === END) break
+            if (item !== undefined) {
+                values.push(item.value as T)
+                continue
+            }
+
+            // Not buffered yet: restart at this item and read it
+            // incrementally, so only the unfinished part waits for input.
+            items = this.items()
+            const next = await this.nextAsync(items, () => {
+                items = this.items()
+                return items
+            })
+            if (next.done) break
+
+            values.push((await next.value.readValueAsync()) as T)
+        }
+
+        this.consumed = true
+        return values
     }
 
     /**
